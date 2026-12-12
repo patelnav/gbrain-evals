@@ -98,7 +98,10 @@ def attempt_report(receipt, destination):
     if not path.is_absolute():
         path = ROOT / path
     try:
-        path.relative_to(destination)
+        # Both sides must use the same spelling for a symlinked temp root
+        # (on macOS, /var is an alias for /private/var). Keep the original
+        # parts for relocation of a receipt saved in another checkout.
+        path.resolve().relative_to(destination)
     except ValueError:
         # Saved receipts retain the original checkout's absolute path. Relocate
         # only its explicitly identified cell/attempt suffix, never another

@@ -117,6 +117,20 @@ class ReportRelocation(unittest.TestCase):
                 result = self.read(prefix + "/precision-hybrid/attempt-2/nested/identified.json")
                 self.assertEqual(result["selected"], "identified report")
 
+    def test_local_report_under_a_symlinked_output_root_needs_no_relocation(self):
+        actual = self.directory.parent.parent
+        alias = Path(self.temp.name) / "alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        report = alias / "local.json"
+        report.write_text('{"local": true}')
+        receipt = dict(data=dict(report_path=str(report)))
+        self.assertEqual(REFRESH.attempt_report(receipt, actual.resolve()), {"local": True})
+        outside = Path(self.temp.name) / "outside.json"
+        outside.write_text("{}")
+        (alias / "escape.json").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            REFRESH.attempt_report(dict(data=dict(report_path=str(alias / "escape.json"))), actual)
+
     def test_foreign_cell_attempt_traversal_and_ambiguous_markers_are_rejected(self):
         for path in ("/original/precision-adaptive/attempt-2/nested/identified.json",
                      "/original/precision-hybrid/attempt-1/nested/identified.json",
