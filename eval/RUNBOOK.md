@@ -13,7 +13,7 @@ The dependency is pinned to a GitHub commit in `package.json`. A symlink means a
 
 If a `gbrain/*` import fails, check the installation and whether a stale local link points to an incompatible checkout. Use `bun link gbrain` only after registering the intended checkout with `bun link` in that checkout.
 
-If PGLite reports a missing `pglite.wasm`, the dependency layout may lack the nested path gbrain expects. This repository's postinstall script creates that link. Re-run installation, or inspect and run `bun scripts/postinstall-pglite-link.ts`.
+If PGLite reports a missing `pglite.wasm`, check that `@electric-sql/pglite` is installed and that no stale local link points at an old gbrain checkout. gbrain's embedded-asset resolver finds the hoisted PGLite copy at the current pins, so v0.10.1 removed the old postinstall link script. A quick check is `bun -e "await import('gbrain/pglite-engine')"`.
 
 ## Know which APIs the command calls
 
@@ -23,7 +23,7 @@ If PGLite reports a missing `pglite.wasm`, the dependency layout may lack the ne
 | Vector and hybrid retrieval in the multi-adapter runner | `OPENAI_API_KEY` |
 | LongMemEval retrieval | Key for the selected embedder; `ANTHROPIC_API_KEY` for generative expansion; `VOYAGE_API_KEY` for Voyage reranking |
 | Cat14 calibration and Cat15 claim extraction | `ANTHROPIC_API_KEY`; their embedding setup is handled by the runner |
-| Cat30–33 SkillOpt | `ANTHROPIC_API_KEY` |
+| Cat30–33 SkillOpt (deprecated: deleted once gbrain's removal of its iterative SkillOpt loop, due on or after 2026-12-03, reaches the pin) | `ANTHROPIC_API_KEY`; `OPENAI_API_KEY` for the default judge (`gpt-6.1-sol`), which makes LLM judge calls only in Cat32 |
 | Cat34 memory conformance | No model API; the subprocess removes provider keys |
 | Cat35 transcript distillation | `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` |
 | Regenerating model-written corpora | Usually `ANTHROPIC_API_KEY`; read the particular generator first |
@@ -31,6 +31,41 @@ If PGLite reports a missing `pglite.wasm`, the dependency layout may lack the ne
 Set keys in your environment using your normal secret-management method. Do not put real keys in commands saved to reports.
 
 A skipped adapter or incomplete receipt is not a measured pass. Some runners accept `--allow-skip` to acknowledge missing prerequisites, but the skip remains part of the result.
+
+## Authorize spending with the budget ledger
+
+LongMemEval, Cat13 and Cat35 refuse to make provider requests until you pass `--budget-usd <dollars>` (or set `BRAINBENCH_BUDGET_USD`). Each run prints its cost estimate first and refuses when the estimate is above the budget. A live Cat14 or Cat29 run needs `--budget-usd <dollars>` or `--budget-run-id <id>` naming an open ledger run, and a live Cat15 or Cat25 run needs `--paid --budget-run-id <id>`. When `all.ts` dispatches them, it passes its own budget run and ledger.
+
+Every request to a paid provider host is reserved in a ledger before it is sent, including SDK retries and the requests gbrain makes internally during extraction and synthesis. After the response, the reservation is reconciled to the provider-reported usage. A request whose usage cannot be read is charged at its full reservation. A reservation that would take the run past `--budget-usd`, or all runs together past the program cap, is refused and the request is never sent.
+
+- The ledger is a SQLite file at `.budget/ledger.sqlite` (gitignored). Use another with `--budget-ledger <path>` or `BRAINBENCH_BUDGET_LEDGER`; create it first with `bun eval/runner/budget-ledger.ts init --budget-ledger <path> --program-cap-usd <dollars>`. A path ending in `.json` means its `.sqlite` sibling, and an old `ledger.json` migrates on first use.
+- The program cap is recorded in the ledger ($500 unless `init` set another). Runners use the recorded cap; an explicit `--program-cap-usd` or `BRAINBENCH_PROGRAM_CAP_USD` that disagrees is refused. Change it with `set-cap`, only with the user's approval.
+- Reservations left open by a crash stay counted against both caps.
+- `bun eval/runner/budget-ledger.ts status` prints committed spend, open reservations and what is left of the cap; `verify` checks the file.
+
+The full guide, including migration, recovery and the event-loop lag recorded in every receipt, is [docs/budget-ledger.md](../docs/budget-ledger.md).
+
+The receipt's `cost` and `delivered_tokens` fields come from this ledger.
+
+## Raise a running Q1 lease
+
+`eval/runner/q1/raise-lease.ts` raises a running lease of a Q1 campaign on both ledgers: the lease's reservation in the campaign ledger, then the VM lease ledger over `ubi-runner ssh`. The file lives outside the campaign's hashed tree. Run it from the checkout of the freeze the campaign runs, with that freeze's state directory. A state directory of another campaign, or of another freeze of the same campaign, is refused.
+
+```sh
+bun eval/runner/q1/raise-lease.ts raise --campaign <manifest.json> --state <dir> --lease <id> --usd <new lease> --reason "<who approved it and why>" [--dry-run]
+bun eval/runner/q1/raise-lease.ts show --campaign <manifest.json> --state <dir> --lease <id>
+```
+
+- **One raise at a time per freeze.** A raise holds `<state>/raise.lock`, in the freeze's state directory, from reading the lease's amount until its record is written. The lock records the holder's pid, host, start time and arguments. Any other raise, dry run included, is refused at once while the lock is held and never waits. A raise whose record cannot be written keeps the lock.
+- **A stale lock.** Nothing breaks a lock automatically. After a crash, a lost session or a record that could not be written, the lock refuses every raise until the person running the campaign clears it. They first run `show` for the holder's lease (the lock file names it) and compare its `lease_usd` with the VM's `budget_usd`. If the VM holds more, the raise reached the VM without a record: they append a record for that lease to `<state>/raises.ndjson` with `from_usd` set to `lease_usd`, `to_usd` set to the VM's amount, `vm_ledger` and `vm_cap_usd` from `show`, and a `reason` naming the reconciliation. If the VM does not hold the raise, or `show` reads no VM because the lease has closed, they compare the host ledger with the lease, because a crash after the host reservation and before the VM step leaves the host holding a raise that `raises.ndjson` never records. The refusal that names the lock prints what it read: the lease's ledger entry, what the host ledger reserves for it and whether it is settled, and the lease's launch amount plus its recorded raises (each rounded to the cent, a confirming copy counted once), with the difference. Any raise of the campaign, `--dry-run` included, prints that refusal again while the lock is held and changes nothing; `show` prints the lease's `usd`, `entry_id`, status and recorded raises, and `bun eval/runner/budget-ledger.ts status --budget-ledger <ledger> --budget-run-id <run_id>`, run from the checkout's root with the `ledger` and `run_id` in `<state>/campaign.json`, prints the campaign run's totals. If the host holds more or less than the lease and its recorded raises, or the refusal could not read them, they stop there: they edit neither the ledger nor `raises.ndjson`, leave the lock held, and bring those amounts to the campaign owner (GBEV-3 for BG1). Until the owner resolves it, a BG1 campaign refuses every reserve, launch, resume and payload once that lease has closed. Otherwise they change nothing. Then they run:
+
+  ```sh
+  bun eval/runner/q1/raise-lease.ts clear-stale-lock --campaign <manifest.json> --state <dir> --confirm <campaign id>
+  ```
+
+  It refuses while the holder's pid is still running on this host, and only clears with the campaign id typed out.
+- **A refused VM step.** When the VM lease ledger refuses the raise, or the VM step fails before its COMMIT, the host reservation is given back. If giving it back fails too, the error names both failures and the amount the host still holds. Don't give it back by hand: `show` prints the lease's launch amount and recorded raises, and `bun eval/runner/budget-ledger.ts status` the campaign run's totals, as in "A stale lock". Stop there, change neither the ledger nor `raises.ndjson`, and bring the error and those amounts to the campaign owner (GBEV-3 for BG1).
+- **An unknown raise.** A VM step that ends without a result (a timeout, an ssh error, output that does not read back) keeps the host reservation and appends the raise to `<state>/raises.ndjson` with `vm_result: "unknown"`, so the campaign and its block cap count the raised amount. Reconcile it only in the safe direction. While the lease runs, read the VM ledger's `budget_usd` with `show`. Only when the VM holds the raised amount, append a confirming copy of the unknown record to `raises.ndjson` with no `vm_result`, `vm_ledger` and `vm_cap_usd` from `show`, and a `reason` naming the reconciliation. When the VM holds the old amount, change nothing: the unknown record stands until the lease settles, so the campaign, its block cap and the host reservation all count the raised amount, and a further raise of that lease is refused because the VM does not hold it.
 
 ## Start with a narrow run
 
@@ -79,11 +114,15 @@ Use the runner's `--ndjson` option for resumable per-question output. Preserve t
 
 ## Cat35 refuses its cost preflight
 
-The default `CAT35_HARD_STOP_USD` is $40. The historical full run projected $45 and required an explicitly chosen $50 cap, despite measuring about $6.20 in judge and fact-extraction costs.
+The default `CAT35_HARD_STOP_USD` is $40. Since 2026-11-01 the defaults are Opus 5.5 distilling and a `gpt-6.1-sol` judge: the two-transcript smoke projects $3.24 and a full run $53.40, so a full run refuses unless you raise the cap explicitly (`CAT35_FULL=1 CAT35_HARD_STOP_USD=60 ... --budget-usd 60`). Neither projection has been measured yet. The historical full run on Sonnet 4.6 projected $45 and required an explicitly chosen $50 cap, despite measuring about $6.20 in judge and fact-extraction costs.
 
 This preflight is deliberately conservative. More importantly, the measured receipt excludes dream-subagent spend because the underlying phase API does not expose it. A receipt total is therefore not a complete invoice.
 
 The default Cat35 command runs two transcripts as a paid setup check. `CAT35_FULL=1` selects the full corpus. Match the task's authorized budget before increasing a cap.
+
+## Cat 40 Hard stops with exit code 3
+
+Cat 40 Hard runs exit 3 with a stable code (for example `HARD_JUDGE_REQUIRED` or `HARD_BUDGET_SHORT`) and print what failed, the fix and any decision Garry must make. Every code, every paid step's command, output path, projection and wall clock are in the [Cat 40 Hard runbook](../docs/benchmarks/cat40-hard/RUNBOOK.md). Hard commands always pass `--judge gpt-6.1-sol`; v1 Cat 40 commands without it are refused on a Hard world. `scripts/cat40-hard.sh hello` checks a setup at $0.
 
 ## Query validation fails
 
@@ -102,7 +141,7 @@ bun run test
 bun test test/eval/query-cli.test.ts test/eval/receipts-manifest.test.ts
 ```
 
-The first command runs the repository suite. The second isolates inexpensive checks. Other useful focused tests include:
+The first command runs the repository suite: the Bun tests under `test/eval/` and `eval/` as four concurrent `bun test --shard` processes (`TEST_SHARDS` changes the count), the Python orchestrator tests and the validators. `bun run test:serial` runs the Bun tests in one process, which is slower but easier to debug. In-memory test brains load a pre-migrated PGLite snapshot per embedding shape from `node_modules/.cache/gbrain-evals/pglite/`; set `GBRAIN_EVALS_PGLITE_SNAPSHOT=0` to replay migrations cold. The second command isolates inexpensive checks. Other useful focused tests include:
 
 ```sh
 bun test eval/runner/queries/validator.test.ts
@@ -111,7 +150,7 @@ bun test eval/runner/adapters/vector.test.ts
 bun test eval/generators/world-html.test.ts
 ```
 
-Those older colocated tests exist, but `bun run test` does not include them automatically.
+Since v0.10.1, `bun run test` and CI include these colocated tests.
 
 At gbrain v0.46.3, PGLite teardown could freeze Bun's test runner in a synchronous WASM loop. That particular problem stopped reproducing at the v0.47.8.0 pin. If it recurs, use an external process timeout to isolate it; a frozen runtime may not service Bun's own timeout.
 
@@ -132,3 +171,94 @@ The committed corpora are the shared test inputs. Model-backed regeneration chan
 For an intentional dataset revision, choose a new corpus version, update the generator/output location and labels together, and validate the new data. A seeded generator can choose the same cases while a model still writes different prose.
 
 Save a worthwhile run under a dated path in `docs/benchmarks/`, including its raw results, settings and code identities. Default files under `eval/reports/` may be overwritten by the next run. The [artifact manifest](../docs/receipts-manifest.json) and its tests check selected saved results; they do not validate every documentation claim.
+
+## Sealed confirmation set
+
+The [sealed confirmation set](../docs/benchmarks/2026-09-29-sealed-confirmation-protocol.md) is private. `bun eval/runner/sealed-confirmation.ts validate|run|answer` never read labels; `score` and `solvability` take the private labels path, refuse a file that does not match the commitment in `eval/data/sealed-confirmation-v1/manifest.json`, and append to the access log first. Do not run it for development: every run is a release decision and needs a committed preregistration. The unit tests use a small fixture built in code. The [v2 set](../docs/benchmarks/2026-10-01-sealed-confirmation-v2-protocol.md) uses the same runner with `--manifest eval/data/sealed-confirmation-v2/manifest.json`.
+
+## Cat36 situation-aware recall and the all-category release gate
+
+Cat36 asks whether generated situation cues help retrieve original evidence for indirect questions. The [2026-09-23 protocol](../docs/benchmarks/2026-09-23-situation-recall-protocol.md) defines the experiment, profiles, budgets, source-only construction boundary, and exact reproduction commands. It is not a published capability result. The declared candidate is `939232f1746381b4e932d620d6c709e29198f14c` (v0.55.0.0, installed as the `gbrain-cues` package alias since 2026-09-29), integrating upstream `31f257a0a7b218b40e03d302bc6913c99f26f0ec` (v0.54.1.1). The previous 470 and f324 candidates and registered 604 baseline keep their own identities and receipts. Publishable comparisons still require independent corpus relevance review, credentials, external budget enforcement, and complete live comparisons.
+
+Start keyless:
+
+```sh
+bun run eval:cat36:smoke
+bun run eval:cat36
+bun eval/runner/situation-recall-regression.ts inventory
+```
+
+The first command scores one development family's four probes; the second scores all 160 development probes. Both explicitly run offline keyword plumbing, with no live generation or embedding calls, and write nonpublishable receipts. The source corpus is still constructed in smoke mode. CI bounds the smoke subprocess to 180 seconds. The inventory command does not run benchmarks; exit 2 lists unresolved required prerequisites rather than a pass.
+
+Cat36's default output is a new `eval/reports/cat36-associative-retrieval/<timestamp>-<pid>/` directory with `build.json`, `probes.ndjson`, and `receipt.json`. Choose another new directory with `--output`. Keep the build and per-probe evidence beside the receipt. An offline `verdict: pass` means the plumbing ran, not that situation cues improve retrieval. `all.ts` also runs only this explicitly labeled Cat36 offline smoke; its other categories retain their existing, potentially paid defaults.
+
+The primary is `all_evidence_in_top5_chunks`, not page recall or answer accuracy. All required original source spans must occur in the five production chunks actually returned. The corpus has 120 families across five domains: 160 development and 320 holdout probes. Negative probes are excluded from positive recall means and receive separate cue false-fire accounting. Do not tune on holdout or treat unreviewed fixture labels as validated capability gold.
+
+Publishable and held-out live runs require an approved `Cat36Profile`, exact product SHA, a verified package-content hash for archive installs, matching baseline/candidate settings, configured provider credentials, and an externally enforced isolated budget covering every paid lane. Do not infer a spending cap from `BRAINBENCH_N`, concurrency, or a number written into a profile. After all prerequisites are ready:
+
+```sh
+bun eval/runner/cat36-associative-retrieval.ts \
+  --profile /absolute/path/to/approved-profile.json \
+  --output /absolute/path/to/new-run-output
+```
+
+Do not append `--profile` to `eval:cat36`, which explicitly selects offline mode. Missing public cue or real contextual-summary execution support blocks the corresponding live arm; a config echo or Cat26 title fallback cannot replace it. Separate source-only builds and fresh output/DB/config/HOME namespaces prevent candidate artifacts from leaking into B or C0. The live embedding cache is keyed by source/model/dimensions/construction identity and input side, with distinct construction-arm namespaces and observed hit/miss counts. A fresh clone has no warm cache; generation, reranking, judging, and cache misses can still repeat paid work.
+
+Explicitly authorized development diagnostics can instead use the protocol's [OpenRouter operator controls](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#openrouter-development-only-pilot). Those local controls do not claim an external provider limit and always produce nonpublishable receipts. The separate [source-only experiment policies](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#source-only-development-policy) fix construction/replay stage ceilings and forbid replay chat. They do not themselves approve a dataset or authorize spending. Historical v1 requires `situation-v3`; v2 requires the exact registered `situation-v4` prompt and source-reference formatter; v3 requires `situation-v5`. The current 939 pin supplies v5 and deliberately cannot be used as a v1/v3 or v2/v4 C1 run. The [LongMemEval-M matched-runner boundary](../docs/benchmarks/2026-09-24-longmemeval-m-pilot-preregistration.md#2026-09-24-v5-matched-runner-boundary) records the same-product C0/C1 gates and keyless integration checks.
+
+### Grounded-answer replay is a separate secondary measurement
+
+The [grounded-answer replay](runner/cat36-grounded-answers.ts) consumes the existing retrieval run's `receipt.json`, `build.json`, and `probes.ndjson`. It leaves them unchanged and sends the answer model only the frozen question and actually returned original excerpts. Gold evidence goes only to the judge. Exact source matching rejects cue prose and inaccessible content; a fluent answer cannot make up for missing required evidence.
+
+Start with validation only, which makes no provider calls and writes no output:
+
+```sh
+bun eval/runner/cat36-grounded-answers.ts \
+  --input /absolute/path/to/existing-C1-dev-output
+bun test test/eval/cat36-grounded-answers.test.ts
+```
+
+After separately approving the answer and judge budgets and configuring their external enforcement, use a `GroundedProfile` rather than a retrieval `Cat36Profile`. It names both models and output-token limits, the exact product identity matching the retrieval build, and separate `answer_budget`/`judge_budget` approvals. The judge must be `claude-haiku-5-5` (`GROUNDED_JUDGE_MODEL`), priced from the budget ledger's table; a replay judged by Haiku 4.5 before 2026-11-01 is a different judge identity and is never pooled with Haiku 5.5 verdicts; answer models use the public OpenAI, Anthropic, or Google gateway routes. The [protocol's grounded-answer section](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#replay-grounded-answers-as-a-separate-secondary-check) lists every field and provider prerequisite.
+
+```sh
+bun eval/runner/cat36-grounded-answers.ts \
+  --execute --input /absolute/path/to/existing-C1-dev-output \
+  --profile /absolute/path/to/approved-grounded-profile.json \
+  --output /absolute/path/to/new-grounded-output \
+  --answer-max-usd "$APPROVED_ANSWER_MAX_USD" \
+  --judge-max-usd "$APPROVED_JUDGE_MAX_USD"
+```
+
+The explicit amounts must equal the two approved profile caps. Neither these flags nor output-token limits enforce a local dollar budget. The driver verifies product bindings before stripping ambient state, then imports the gateway under fresh recorded HOME/config/XDG/database paths. Only the approved answer/judge credentials survive; other provider, source, and database settings do not. It restores the environment even after failures. Parallel replays need separate processes.
+
+The new `cat36-grounded-answers` receipt and `answers.ndjson` preserve original answers, token usage, raw judge responses, retries, and failures. SUT failures are misses; judge failures are excluded and keep incomplete runs nonpublishable. Failed-call usage can be unknown, and the shared judge's dollar figure is an estimate, not a billing ledger. Offline injected runs remain plumbing-only. No grounded-answer score replaces the retrieval primary, and no live result is claimed here.
+
+### Native operation conformance and release comparison
+
+Native operation conformance is a separate keyless replay:
+
+```sh
+bun eval/runner/cat36-operation-conformance.ts --offline --smoke
+```
+
+It calls native `search`, `query`, and `recall`, retaining their raw responses instead of imposing the raw-five primary. Offline `query` disables expansion; live operation replay retains the native default. It checks explicit cue-prose fields, original chunk text, and source-policy serialization, not answer quality or every possible paraphrase. A missing required operation blocks before paid import. Use `--surfaces search,query` only for a clearly labeled subset diagnostic. Its separate output directory contains `build.json`, `operations.ndjson`, and `receipt.json`; all offline outputs remain nonpublishable.
+
+The all-category comparator is stricter than the legacy `all.ts` report. It requires every registered cell, complete matched probe IDs and denominators, actual feature observations where applicable, native floors, correct loaded product identity, a publishable receipt, and successful child termination. Required unsupported categories remain blocked. Cats5/8/9 need real reviewed runtime catalogs; their templates and default native baseline-only verdicts are not full release evidence. Cat34's official keyless tests and its separately budgeted semantic-delivery profile remain distinct.
+
+Compare only collected strict receipts against the preregistered run manifest:
+
+```sh
+bun eval/runner/situation-recall-regression.ts compare \
+  /absolute/path/to/frozen-run-manifest.json \
+  /absolute/path/to/collected-cell-results.json
+```
+
+Every category/slice must be non-worse, with zero allowed observed decline and no lost critical known-correct case. Cat36 also targets at least a 10-point indirect recall gain with a positive family-clustered interval. A broader retrieval claim additionally requires a preregistered, multiplicity-corrected gain on an existing opportunity benchmark. Incomplete, noisy, partial, or skipped results cannot promote the feature. Preserve them rather than changing the corpus, relaxing floors, or repeating until a favorable result appears.
+
+For a smaller existing-retrieval development check, `situation-recall-cat13b.ts --profile <file> --output <new-dir>` validates a separate native gbrain-cohort pilot; add `--execute` only after explicit budget approval and verified external caps. It preserves the 30-query, 20-page source-swamp inputs and native five-page protocol, with `token_budget: 12000`. It is not full Cat13b release coverage and does not share Cat36's exact-span primary. See the protocol's [bounded pilot instructions](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#a-bounded-existing-benchmark-pilot).
+
+LongMemEval answer replay requires new retrieval artifacts collected with `--retain-evidence`; it will not fetch extra text to repair historical ID-only rows. `longmemeval-answers.ts --dataset <file> --rows <ndjson> --receipt <file> --adapter <name>` validates those inputs without providers. The separately approved live path uses hash-pinned models/data, fresh output and independent external answer/judge allowances. Its shared-judge grounding result is not the official LongMemEval answer-accuracy protocol; see the [replay contract](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#retain-longmemeval-evidence-before-answer-replay).
+
+For capture itself, `--retain-evidence` also requires a fresh `--ndjson <file>`, an explicit fresh `--output <file.json>` (and its derived Markdown path), and a fresh receipt path selected by `--reports-dir <dir>`. It does not resume into old artifacts. The protocol provides a complete capture command; do not merely append the flag to an old run command. Capture may make provider calls and requires its own authorization and enforced allowance.
+
+`situation-recall-regression.ts collect <frozen-profile.json> <native-artifact.json>` normalizes retained observations for Cats2/4/6/18/18b/24/35. It explicitly returns `release_eligible: false`; it is not the paired release decision. `situation-recall-associative.ts --profile <json> --output <fresh-dir> [--corpus <dir>]` validates the separate development recipes by default. Its live path requires `--live --allow-paid`, exact recipe/corpus review and external cap admission. See the protocol's [native collection](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#collect-retained-native-observations) and [associative replay](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#exercise-separate-associative-development-recipes) contracts, including the blocked traversal and transport cases.

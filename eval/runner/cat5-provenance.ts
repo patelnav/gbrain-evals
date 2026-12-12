@@ -48,13 +48,16 @@
  * Every run writes a receipt (eval/reports/cat5-provenance/receipt.json by
  * default).
  *
- * Gold input: `eval/data/gold/citations.json` with `{version, claims: [...]}`.
- * v1 ships with a template. Day 3b corpus generation + hand-authoring fills
- * in real claims sampled from the amara-life-v1 brain-export. Until then,
- * this runner is validated on synthetic test fixtures.
+ * Gold input: a reviewed `{version, claims: [...]}` catalog passed in by the
+ * caller. None exists: the one-claim `eval/data/gold/citations.json` template
+ * was removed in 0.10.1 because nothing could generate its labels. Until a
+ * reviewed catalog exists, this runner is validated on synthetic fixtures.
  */
 
 import Anthropic from '@anthropic-ai/sdk';
+import { fitAnthropicRequest, temperatureSent, toolChoiceSent, withThinkingRoom } from './anthropic-request.ts';
+import { judgeClientFor } from './openai-judge-shim.ts';
+import { judgePrice, priceOf } from './judge.ts';
 import { ProbeAccounting, type ProbeSummary } from './probe-accounting.ts';
 import {
   writeReceipt,
@@ -102,6 +105,7 @@ export interface ClaimScore {
   expected_label: ClaimLabel;
   matches_expected: boolean;
   judge_rationale: string;
+  /** Every prompt token the classifier read, cache reads and writes included, so tokens and cost_usd agree. */
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
@@ -132,7 +136,7 @@ export interface Cat5Report {
 export interface Cat5Config {
   /** Anthropic client. Defaults to lazy singleton reading ANTHROPIC_API_KEY. */
   client?: Anthropic;
-  /** Haiku model id. Default: claude-haiku-4-5-20251001. */
+  /** Judge model id. Default: DEFAULT_JUDGE_MODEL (gpt-6.3-astra). */
   model?: string;
   /** Max tokens per judge call. Default 400. */
   maxTokens?: number;
@@ -142,23 +146,16 @@ export interface Cat5Config {
   enableThreshold?: boolean;
 }
 
-// ─── Defaults + pricing ──────────────────────────────────────────────
+// ─── Defaults ────────────────────────────────────────────────────────
 
-const DEFAULT_MODEL = 'claude-haiku-4-5-20251001';
+export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
 const DEFAULT_MAX_TOKENS = 400;
 const DEFAULT_THRESHOLD = 0.9;
-
-const PRICE_INPUT_PER_M = 1.0;
-const PRICE_OUTPUT_PER_M = 5.0;
 
 let defaultClient: Anthropic | null = null;
 function getDefaultClient(): Anthropic {
   if (!defaultClient) defaultClient = new Anthropic();
   return defaultClient;
-}
-
-function priceOf(input: number, output: number): number {
-  return (input * PRICE_INPUT_PER_M + output * PRICE_OUTPUT_PER_M) / 1_000_000;
 }
 
 // ─── Tool definition ─────────────────────────────────────────────────
@@ -262,9 +259,10 @@ export async function classifyClaim(
   sources: GroundTruthPage[],
   config: Cat5Config = {},
 ): Promise<ClaimScore> {
-  const client = config.client ?? getDefaultClient();
-  const model = config.model ?? DEFAULT_MODEL;
-  const maxTokens = config.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const model = config.model ?? DEFAULT_JUDGE_MODEL;
+  const client = config.client ?? judgeClientFor(model, getDefaultClient);
+  const price = judgePrice(model);
+  const maxTokens = config.maxTokens ?? withThinkingRoom(model, DEFAULT_MAX_TOKENS);
   const userContent = renderClaimPrompt(claim, sources);
 
   let inputTokens = 0;
@@ -272,7 +270,7 @@ export async function classifyClaim(
   let cost = 0;
 
   async function callOnce(): Promise<ParsedClassification | null> {
-    const response = await client.messages.create({
+    const response = await client.messages.create(fitAnthropicRequest({
       model,
       max_tokens: maxTokens,
       // WS0 judge policy: temperature 0 — classifications must be reproducible.
@@ -283,10 +281,10 @@ export async function classifyClaim(
       tools: [CLASSIFY_CLAIM_TOOL],
       tool_choice: { type: 'tool', name: 'classify_claim' },
       messages: [{ role: 'user', content: userContent }],
-    });
-    inputTokens += response.usage.input_tokens;
+    }));
+    inputTokens += response.usage.input_tokens + (response.usage.cache_read_input_tokens ?? 0) + (response.usage.cache_creation_input_tokens ?? 0);
     outputTokens += response.usage.output_tokens;
-    cost += priceOf(response.usage.input_tokens, response.usage.output_tokens);
+    cost += priceOf(price, response);
     return parseClassification(response);
   }
 
@@ -396,7 +394,7 @@ export function aggregate(
 // ─── Runner entry ─────────────────────────────────────────────────────
 
 export interface RunCat5Options extends Cat5Config {
-  /** Claims to evaluate. Typically loaded from eval/data/gold/citations.json. */
+  /** Claims to evaluate, from a reviewed catalog (none is committed). */
   claims: Claim[];
   /**
    * Source pages indexed by slug. The runner resolves each claim's
@@ -456,6 +454,7 @@ async function runConcurrently<T, R>(
 }
 
 export async function runCat5(opts: RunCat5Options): Promise<Cat5Report> {
+  judgePrice(opts.model ?? DEFAULT_JUDGE_MODEL);
   const startedAt = new Date().toISOString();
   const concurrency = opts.concurrency ?? 4;
   const acc = new ProbeAccounting(opts.claims.length);
@@ -504,7 +503,7 @@ function writeCat5Receipt(
   summary: ProbeSummary,
   startedAt: string,
 ): void {
-  const model = opts.model ?? DEFAULT_MODEL;
+  const model = opts.model ?? DEFAULT_JUDGE_MODEL;
   const base = {
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
@@ -518,6 +517,8 @@ function writeCat5Receipt(
     resolved_config: {
       classifier_model: model,
       classifier_temperature: 0,
+      temperature_sent: temperatureSent(model, 0),
+      tool_choice_sent: toolChoiceSent(model),
       threshold: opts.threshold ?? DEFAULT_THRESHOLD,
       thresholds_enabled: opts.enableThreshold ?? false,
       // WS5: cat5 classifies gold claims against gold pages — no gbrain
@@ -526,7 +527,7 @@ function writeCat5Receipt(
       search_mode: 'not_applicable (no retrieval in this eval)',
       reranker_enabled: 'not_applicable (no retrieval in this eval)',
     },
-    judge: { model, temperature: 0 },
+    judge: { model, temperature: temperatureSent(model, 0) },
     started_at: startedAt,
     finished_at: new Date().toISOString(),
   } as const;

@@ -81,7 +81,7 @@
  *     reading a --search-pin arm.
  *
  * Run:
- *   bun eval/runner/cat13-conceptual.ts                  # live embeds (OPENAI_API_KEY)
+ *   bun eval/runner/cat13-conceptual.ts --budget-usd 5   # live embeds (OPENAI_API_KEY); every request reserved in the budget ledger
  *   bun eval/runner/cat13-conceptual.ts --stub-embed     # hermetic, no keys
  *   CAT13_PROBES=1000 bun eval/runner/cat13-conceptual.ts
  *   CAT13_PROBES=200 bun eval/runner/cat13-conceptual.ts --adapter vector
@@ -91,30 +91,49 @@
  *     bun eval/runner/cat13-conceptual.ts --reranker off --autocut off --keyword-arm-confidence-floor 0.65
  *   CAT13_EMBEDDING_MODEL=voyage:voyage-4 CAT13_EMBED_DIMS=1024 \
  *     bun eval/runner/cat13-conceptual.ts --reranker off --autocut off --search-pin search.metadata_boost_gate=lexical
+ *   GBRAIN_EVAL_ENGINE=rust bun eval/runner/cat13-conceptual.ts --stub-embed --adapter gbrain --gbrain <checkout>[@ref]
+ *
+ * Engine (gbrain RUST_ENGINE.md gate E1): GBRAIN_EVAL_ENGINE=pglite|postgres|rust opens the gbrain arm's brain through
+ * eval-engine.ts, and --gbrain (or GBRAIN_UNDER_TEST) names the build the gbrain arm, the gateway and the search-mode
+ * bundle come from. The other arms keep the pinned gbrain. With neither, the pinned gbrain's in-memory PGLite, as before.
  */
 
 import { readdirSync, readFileSync, mkdirSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
-import { join, dirname } from 'path';
-import {
-  configureGateway, __setEmbedTransportForTests, getEmbeddingModel, getEmbeddingDimensions,
-} from 'gbrain/ai/gateway';
-import { loadOverridesFromConfig, resolveSearchMode, KNOBS_HASH_VERSION } from '../../node_modules/gbrain/src/core/search/mode.ts';
+import { basename, join, dirname } from 'path';
+import * as pinnedGateway from 'gbrain/ai/gateway';
+import type * as SearchMode from '../../node_modules/gbrain/src/core/search/mode.ts';
 import { RipgrepBm25Adapter } from './adapters/grep-only.ts';
 import { VectorOnlyAdapter } from './adapters/vector.ts';
 import { HybridNoGraphAdapter } from './adapters/vector-grep-rrf-fusion.ts';
 import { observedSearchFailures, type SearchObservedStats, type SearchObservation } from './retrieval-pins.ts';
 import { GbrainInlineAdapter } from './adapters/gbrain-inline.ts';
+import {
+  EvalEngineUnavailable, EVAL_ENGINE_REFUSED_EXIT, evalEngineRefusalMessage, gateRunnerReceiptFields, openScratchEvalEngine, preflightGateEngine,
+  requestedEvalEngine, type EvalEngineKind, type GateRunnerContext,
+} from './eval-engine.ts';
+import { importGbrain, resolveGbrainUnderTest } from './gbrain-under-test.ts';
+import { EmbeddingCache, makeCachingTransport } from './longmemeval-cache.ts';
+import { createRequire } from 'node:module';
+import { VectorRerankAdapter } from './adapters/vector-rerank.ts';
 import type { EvalAdapterConfig } from './eval-adapter-config.ts';
 import type { Adapter, Page, Query, RankedDoc } from './types.ts';
 import { sanitizePage, sanitizeQuery } from './types.ts';
-import { ndcgAtK, precisionAtK } from './metrics.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
 import {
   writeReceipt, receiptPath, RECEIPT_SCHEMA_VERSION, BENCHMARK_VERSION,
   type Receipt, type ReceiptVerdict,
 } from './receipt.ts';
+import { attestPreregistration } from './prereg.ts';
+import { BudgetExceededError, budgetOptionsFrom, receiptCost, startPaidRun, type BudgetOptions, type BudgetRun, type PaidRequestGuard } from './budget-ledger.ts';
+import { registryEntry } from '../registry.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
+import { assertPayload, InputAllowlistError } from './evaluator/allowlist.ts';
+import {
+  assertCat13Alignment, cat13ForbiddenValues, cat13GoldFromProbes, scoreCat13, CAT13_BOUNDARIES, CAT13_SUT_PAGE, CAT13_SUT_QUERY, type Cat13Gold,
+} from './evaluator/cat13.ts';
+import type { GoldStore } from './evaluator/gold-store.ts';
+import { REFERENCE_SCORER_VERSION } from './evaluator/reference-scorer.ts';
 
 export const TOP_K = 5;
 const CATEGORY = 'cat13-conceptual';
@@ -151,7 +170,7 @@ export interface RichPage extends Page {
 }
 
 export function loadCorpus(dir: string): RichPage[] {
-  const files = readdirSync(dir).filter(f => f.endsWith('.json') && !f.startsWith('_'));
+  const files = readdirSync(dir).filter(f => f.endsWith('.json') && !f.startsWith('_')).sort();
   const out: RichPage[] = [];
   for (const f of files) {
     const p = JSON.parse(readFileSync(join(dir, f), 'utf-8'));
@@ -327,6 +346,45 @@ const SYNONYMS: Record<string, string[]> = {
 
 // ─── Probe generator ──────────────────────────────────────────────
 
+/**
+ * Templates whose query text copies the grade-3 target's own title,
+ * description or body phrases (A-14, audit 2026-09-28): title paraphrase and
+ * variation embed the concept name, description paraphrase embeds its
+ * description, body-fuzzy embeds phrases extracted from its compiled truth,
+ * and semantic-neighborhood names the concept it grades 3. They favor
+ * lexical retrieval, so they are reported as a lexical control beside the
+ * conceptual probes (synonym and company-neighborhood templates), never
+ * mixed into a "conceptual" headline.
+ */
+export const GOLD_TEXT_TEMPLATES: ReadonlySet<string> = new Set([
+  'title-paraphrase', 'title-variation', 'description-paraphrase', 'body-fuzzy', 'semantic-neighborhood',
+]);
+
+export type ProbeClass = 'conceptual' | 'lexical_control';
+
+export function probeClass(template: string): ProbeClass {
+  return GOLD_TEXT_TEMPLATES.has(template) ? 'lexical_control' : 'conceptual';
+}
+
+export interface ClassScore { ndcg5: number; p1_strict: number; count: number }
+
+/** nDCG@5 and strict P@1 split by probe class, over an optional subset. */
+export function scoreByProbeClass(
+  rows: ReadonlyArray<{ template: string; subset: string; ndcg5: number; p1_strict: number }>,
+  subset?: string,
+): Record<ProbeClass, ClassScore> {
+  const out = {} as Record<ProbeClass, ClassScore>;
+  for (const cls of ['conceptual', 'lexical_control'] as const) {
+    const picked = rows.filter(r => probeClass(r.template) === cls && (subset === undefined || r.subset === subset));
+    out[cls] = {
+      ndcg5: picked.length ? picked.reduce((a, r) => a + r.ndcg5, 0) / picked.length : 0,
+      p1_strict: picked.length ? picked.reduce((a, r) => a + r.p1_strict, 0) / picked.length : 0,
+      count: picked.length,
+    };
+  }
+  return out;
+}
+
 export interface Probe {
   q: Query;
   /** Slugs whose rank-1 placement counts as a strict hit (grade-3 set). */
@@ -381,7 +439,10 @@ export function buildProbes(
   seed: number = PROBE_SEED,
 ): { probes: Probe[]; gradesByQuery: Map<string, Map<string, number>> } {
   const rng = mulberry32(seed);
-  const concepts = pages.filter(p => p.slug.startsWith('concepts/'));
+  // The shared rng is consumed per concept, so enumeration order must not
+  // depend on the caller or the filesystem (A-06: Bun readdirSync is unsorted).
+  const concepts = pages.filter(p => p.slug.startsWith('concepts/'))
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   const pageBySlug = new Map(pages.map(p => [p.slug, p]));
 
   // Co-occurrence graph: concepts that share >=1 related_company or related_person score 1.
@@ -630,7 +691,6 @@ export function resolveEmbedder(
 const PROVIDER_KEY_ENV: Record<string, string> = {
   openai: 'OPENAI_API_KEY',
   voyage: 'VOYAGE_API_KEY',
-  zeroentropyai: 'ZEROENTROPY_API_KEY',
   mistral: 'MISTRAL_API_KEY',
 };
 
@@ -639,6 +699,9 @@ export function providerKeyEnv(model: string): string {
   const provider = model.split(':')[0].toLowerCase();
   return PROVIDER_KEY_ENV[provider] ?? `${provider.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`;
 }
+
+/** The gateway members this runner calls: the pinned gbrain's, or the --gbrain build's for the gbrain arm. */
+export type GatewayModule = Pick<typeof pinnedGateway, 'configureGateway' | '__setEmbedTransportForTests' | 'getEmbeddingModel' | 'getEmbeddingDimensions'>;
 
 // ─── Stub embed transport (hermetic runs; mirrors cat26's pattern) ──
 
@@ -675,19 +738,21 @@ function makeHashEmbedTransport(dims: number) {
  * real key in the environment, a 401 in CI. Both calls below are cheap and
  * idempotent, so every run re-asserts its own transport.
  */
-export function ensureGateway(stubEmbed: boolean, embedder: EmbedderConfig = resolveEmbedder()): void {
+export function ensureGateway(stubEmbed: boolean, embedder: EmbedderConfig = resolveEmbedder(), gateway: GatewayModule = pinnedGateway): void {
   if (stubEmbed) {
     const keyEnv = providerKeyEnv(embedder.model);
     if (!process.env[keyEnv]) process.env[keyEnv] = 'dummy-embed-transport-stubbed';
   }
-  configureGateway({
+  gateway.configureGateway({
     embedding_model: embedder.model,
     embedding_dimensions: embedder.dims,
     env: process.env as Record<string, string | undefined>,
+    // gbrain reads OLLAMA_BASE_URL only through buildGatewayConfig; a direct configureGateway needs base_urls.
+    ...(process.env.OLLAMA_BASE_URL ? { base_urls: { ollama: process.env.OLLAMA_BASE_URL } } : {}),
   });
-  __setEmbedTransportForTests(
+  gateway.__setEmbedTransportForTests(
     stubEmbed
-      ? (makeHashEmbedTransport(embedder.dims) as unknown as Parameters<typeof __setEmbedTransportForTests>[0])
+      ? (makeHashEmbedTransport(embedder.dims) as unknown as Parameters<GatewayModule['__setEmbedTransportForTests']>[0])
       : null,
   );
 }
@@ -910,6 +975,12 @@ export interface AdapterScore {
   byTemplate: Record<string, { ndcg: number; count: number }>;
   probesScored: number;
   wallMs: number;
+  /** Ingest vs query-phase ledger spend and per-query latency. */
+  phase?: PhaseStats;
+  /** Present only with --warm-passes N > 0. Quality numbers always come from the first (cold) pass. */
+  warm?: WarmPassStats;
+  /** What the per-search `degraded` flags on this adapter's rows were read from (see searchDegradation). */
+  degraded_signal: DegradedSignal;
   /** Tuning / held-out rollups when a ConceptSplit was supplied. */
   splits?: {
     seed: number;
@@ -930,7 +1001,21 @@ export interface AdapterScore {
     index: number; id: string; text: string; template: string;
     subset: ProbeSubset | 'all'; graded_gold: Record<string, number>;
     ranked_pages: RankedDoc[]; ndcg5: number; p5_graded: number; p1_strict: number;
+    /** Paired-comparison cluster: the target concept (the first, sorted, for multi-target probes). */
+    cluster_id: string;
+    /** Returned page ids that repeated an earlier one (a broken adapter; repeats earn nothing). */
+    duplicate_results?: number;
     error?: string;
+    /** Wall time of the adapter's query() call for this probe (ms, Date.now resolution); absent when it threw. */
+    latency_ms?: number;
+    /** One entry per timed --warm-passes repeat of this probe (ms), degraded repeats included; absent without the flag. */
+    warm_latency_ms?: number[];
+    /** True when this scored-pass search ran degraded (see searchDegradation); scored-pass latency rules ignore it. */
+    degraded: boolean;
+    /** Short reason codes, comma-joined; present only when degraded. */
+    degraded_reason?: string;
+    /** One entry per --warm-passes repeat, in pass order: its latency (absent when it threw) and degraded flag. */
+    warm_searches?: WarmSearch[];
     search_observation?: SearchObservation;
   }>;
 }
@@ -976,12 +1061,119 @@ export interface ScoreAdapterOptions {
   initConfig?: Record<string, unknown>;
   /** When supplied, tuning / held-out rollups are computed alongside the overall numbers. */
   split?: ConceptSplit;
+  /** Evaluator-side gold from the separate loader. Defaults to a store built from gradesByQuery. */
+  gold?: GoldStore<Cat13Gold>;
+  /** Cumulative ledger spend of this run; read around init and the query loop to split ingest from query cost. */
+  spentUsd?: () => number;
+  /** Extra unscored passes over the same probes on the same brain, timed only (--warm-passes). */
+  warmPasses?: number;
+  /** The gateway the adapter embeds through, read back after init; defaults to the pinned gbrain's. */
+  gateway?: GatewayModule;
+}
+
+/** Latency of the unscored repeat passes (--warm-passes): the same probes, in order, on the already-queried brain. */
+export interface WarmPassStats {
+  passes: number;
+  /** Latency of the clean warm searches only: degraded ones (warm_excluded_degraded) are left out. */
+  query_ms: PhaseStats['query_ms'];
+  /** Warm searches run: passes x probes. */
+  searches: number;
+  /** Timed, not degraded: the searches behind query_ms. searches = clean_searches + warm_excluded_degraded. */
+  clean_searches: number;
+  /** Warm searches left out of query_ms because they ran degraded, thrown ones included (those are also in failures). */
+  warm_excluded_degraded: number;
+  /** Count of each reason code across the excluded searches (one search can carry several). */
+  degraded_reasons: Record<string, number>;
+  degraded_signal: DegradedSignal;
+  /** Repeat queries whose top-5 page ids differed from the scored first pass. */
+  top5_changed: number;
+  /** Warm searches whose query() threw. */
+  failures: number;
+  /** Ledger spend of the warm passes alone (live runs only); the first pass's query cost leaves it out. */
+  cost_usd: number | null;
+}
+
+/** Query-phase cost and latency of one adapter run (live runs only for cost). */
+export interface PhaseStats {
+  ingest_cost_usd: number | null;
+  query_cost_usd: number | null;
+  cost_per_1000_queries_usd: number | null;
+  query_ms: { mean: number; p50: number; p95: number } | null;
+}
+
+export function phaseStats(latencies: number[], spent: { start: number | null; afterInit: number | null; end: number | null }, queries: number): PhaseStats {
+  const sorted = [...latencies].sort((a, b) => a - b);
+  const pct = (q: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))]!;
+  const queryCost = spent.afterInit !== null && spent.end !== null ? spent.end - spent.afterInit : null;
+  return {
+    ingest_cost_usd: spent.start !== null && spent.afterInit !== null ? spent.afterInit - spent.start : null,
+    query_cost_usd: queryCost,
+    cost_per_1000_queries_usd: queryCost !== null && queries > 0 ? queryCost / queries * 1000 : null,
+    query_ms: sorted.length ? { mean: sorted.reduce((a, b) => a + b, 0) / sorted.length, p50: pct(0.5), p95: pct(0.95) } : null,
+  };
 }
 
 /** Duck-typed optional adapter hooks (GbrainInlineAdapter / HybridNoGraphAdapter expose them). */
 interface EchoingAdapter {
   resolvedConfig?: (state: unknown) => Record<string, string>;
-  observedStats?: (state: unknown) => ObservedStats;
+  observedStats?: (state: unknown) => ObservedStats & { rerank_failures?: Array<{ query_id: string; reasons: string[] }> };
+}
+
+/**
+ * Where a per-search `degraded` flag comes from, strongest first:
+ *   - search_observation: the adapter records one SearchObservation per
+ *     gbrain search (GbrainInlineAdapter, vector-grep-rrf-fusion). Degraded
+ *     means that observation's `failures` list is non-empty: gbrain's own
+ *     meta said the vector arm did not run (`vector_not_enabled`), a fail-open
+ *     stage fired (`meta.degraded`, e.g. `reranker_skipped:no_key`), the meta
+ *     was missing, the reranker or expansion did not match the pin, the
+ *     relational arm errored, or the search threw. It is the same list that
+ *     already makes a scored pass `execution_incomplete`. A search that left
+ *     no observation is `search_observation_missing`.
+ *   - rerank_observation: the adapter reports reranker skips, failures and
+ *     pass-throughs per query (vector-rerank); each new entry is degraded.
+ *   - query_error_only: no per-search signal (grep-only, vector); only a
+ *     thrown query() is degraded.
+ */
+export type DegradedSignal = 'search_observation' | 'rerank_observation' | 'query_error_only';
+
+/** One warm repeat of one probe. */
+export interface WarmSearch {
+  pass: number;
+  latency_ms?: number;
+  degraded: boolean;
+  degraded_reason?: string;
+}
+
+interface DegradationCursor { observations: number; rerankFailures: number }
+
+function degradationCursor(hooks: EchoingAdapter, state: unknown): DegradationCursor {
+  const o = typeof hooks.observedStats === 'function' ? hooks.observedStats(state) : undefined;
+  return { observations: o?.search_observations?.length ?? 0, rerankFailures: o?.rerank_failures?.length ?? 0 };
+}
+
+const DEGRADED_REASON_MAX = 200;
+
+/** Read what this one search reported since `before` (reason codes only, never error text). */
+export function searchDegradation(hooks: EchoingAdapter, state: unknown, before: DegradationCursor, threw: boolean): { signal: DegradedSignal; reasons: string[] } {
+  const o = typeof hooks.observedStats === 'function' ? hooks.observedStats(state) : undefined;
+  const reasons: string[] = [];
+  let signal: DegradedSignal = 'query_error_only';
+  if (o?.search_observations) {
+    signal = 'search_observation';
+    const fresh = o.search_observations.slice(before.observations);
+    if (fresh.length === 0) reasons.push('search_observation_missing');
+    for (const observation of fresh) reasons.push(...observation.failures);
+  } else if (o?.rerank_failures) {
+    signal = 'rerank_observation';
+    for (const f of o.rerank_failures.slice(before.rerankFailures)) reasons.push(...f.reasons.map(r => `rerank:${r}`));
+  }
+  if (threw && !reasons.includes('search_threw')) reasons.push('query_error');
+  return { signal, reasons: [...new Set(reasons)] };
+}
+
+function degradedFields(reasons: string[]): { degraded: boolean; degraded_reason?: string } {
+  return reasons.length ? { degraded: true, degraded_reason: reasons.join(',').slice(0, DEGRADED_REASON_MAX) } : { degraded: false };
 }
 
 export async function scoreAdapter(
@@ -993,19 +1185,31 @@ export async function scoreAdapter(
   opts: ScoreAdapterOptions = {},
 ): Promise<AdapterScore> {
   const t0 = Date.now();
+  const gold = opts.gold ?? cat13GoldFromProbes(probes, gradesByQuery);
+  assertCat13Alignment(gold, probes);
   const publicPages = pages.map(sanitizePage);
+  for (const page of publicPages) assertPayload(CAT13_SUT_PAGE, page);
+  const spentStart = opts.spentUsd?.() ?? null;
   const state = await adapter.init(publicPages, { name: adapter.name, ...(opts.initConfig ?? {}) });
+  const spentAfterInit = opts.spentUsd?.() ?? null;
+  // Teardown runs even when scoring throws, so no scratch database or Rust temp directory is left behind.
+  try {
+  const latencies: number[] = [];
 
   // Read the gateway AFTER init: adapters that call configureGateway themselves
   // (vector, vector-grep-rrf-fusion) must land on the run's embedder, and the
   // receipt should show it rather than assume it.
   let gatewayAfterInit: AdapterScore['gatewayAfterInit'];
   try {
-    gatewayAfterInit = { model: getEmbeddingModel(), dims: getEmbeddingDimensions() };
+    const gateway = opts.gateway ?? pinnedGateway;
+    gatewayAfterInit = { model: gateway.getEmbeddingModel(), dims: gateway.getEmbeddingDimensions() };
   } catch {
     gatewayAfterInit = undefined; // gateway unconfigured (pure unit tests) — nothing to echo
   }
 
+  const hooks = adapter as unknown as EchoingAdapter;
+  // Set from the first search; adapters report one signal kind for a whole run.
+  let degradedSignal: DegradedSignal | undefined;
   const overall = newAccum();
   const tuning = newAccum();
   const holdout = newAccum();
@@ -1015,36 +1219,49 @@ export async function scoreAdapter(
 
   for (const [index, probe] of probes.entries()) {
     const probeId = `${adapter.name}:${probe.q.id}`;
-    const grades = gradesByQuery.get(probe.q.id)!;
     let ndcg = 0;
     let p5 = 0;
     let p1 = 0;
+    let duplicates = 0;
     let rankedPages: RankedDoc[] = [];
     let error: string | undefined;
+    let latencyMs: number | undefined;
+    let threw = false;
+    const publicQuery = sanitizeQuery(probe.q);
+    assertPayload(CAT13_SUT_QUERY, publicQuery, cat13ForbiddenValues(gold, probe.q.id));
+    const cursor = degradationCursor(hooks, state);
     try {
-      const results: RankedDoc[] = await adapter.query(sanitizeQuery(probe.q), state);
+      const tq = Date.now();
+      const results: RankedDoc[] = await adapter.query(publicQuery, state);
+      latencyMs = Date.now() - tq;
+      latencies.push(latencyMs);
       rankedPages = results.slice(0, TOP_K);
-      const ids = results.map(r => r.page_id);
-      const rawNdcg = ndcgAtK(ids, grades, TOP_K);
-      ndcg = Number.isNaN(rawNdcg) ? 0 : rawNdcg;
-      const relevant = new Set([...grades.entries()].filter(([, g]) => g >= 1).map(([slug]) => slug));
-      p5 = precisionAtK(ids, relevant, TOP_K);
-      if (ids.length > 0 && probe.targetSlugs.includes(ids[0])) p1 = 1;
+      const reference = scoreCat13(gold, probe.q.id, results.map(r => r.page_id), TOP_K);
+      ndcg = Number.isNaN(reference.ndcg) ? 0 : reference.ndcg;
+      p5 = reference.precision;
+      p1 = reference.top1_strict;
+      duplicates = reference.duplicates;
       acc.score(probeId, ndcg);
     } catch (err) {
       // The system under test failed the probe: scored 0 (miss), kept in the
       // denominator (probe-accounting sut policy).
       acc.error(probeId, 'sut', String(err));
       error = String(err);
+      threw = true;
       ndcg = 0;
       p5 = 0;
       p1 = 0;
     }
+    const degradation = searchDegradation(hooks, state, cursor, threw);
+    degradedSignal ??= degradation.signal;
     perQuery.push({
       index, id: probe.q.id, text: probe.q.text, template: probe.template,
       subset: opts.split ? probeSubset(probe, opts.split) : 'all',
-      graded_gold: Object.fromEntries(grades), ranked_pages: rankedPages,
-      ndcg5: ndcg, p5_graded: p5, p1_strict: p1, ...(error ? { error } : {}),
+      graded_gold: gold.read(probe.q.id).grades, ranked_pages: rankedPages,
+      ndcg5: ndcg, p5_graded: p5, p1_strict: p1, cluster_id: [...probe.targetSlugs].sort()[0] ?? probe.q.id,
+      ...(duplicates ? { duplicate_results: duplicates } : {}), ...(error ? { error } : {}),
+      ...(latencyMs !== undefined ? { latency_ms: latencyMs } : {}),
+      ...degradedFields(degradation.reasons),
     });
     addToAccum(overall, probe.template, ndcg, p5, p1);
     if (opts.split) {
@@ -1057,16 +1274,68 @@ export async function scoreAdapter(
     }
   }
 
-  const hooks = adapter as unknown as EchoingAdapter;
+  const phase = phaseStats(latencies, { start: spentStart, afterInit: spentAfterInit, end: opts.spentUsd?.() ?? null }, probes.length);
   const resolvedConfig = typeof hooks.resolvedConfig === 'function' ? hooks.resolvedConfig(state) : undefined;
-  const observed = typeof hooks.observedStats === 'function' ? hooks.observedStats(state) : undefined;
+  const observedLive = typeof hooks.observedStats === 'function' ? hooks.observedStats(state) : undefined;
+  // Snapshot before any warm pass, so repeat queries never add to the first pass's observations.
+  const observed = observedLive && opts.warmPasses ? structuredClone(observedLive) : observedLive;
   const observationsById = new Map(observed?.search_observations?.map(o => [o.query_id, o]));
   for (const row of perQuery) {
     const observation = observationsById.get(row.id);
     if (observation) row.search_observation = observation;
   }
 
-  if (adapter.teardown) await adapter.teardown(state);
+  let warm: WarmPassStats | undefined;
+  if (opts.warmPasses) {
+    const spentBeforeWarm = opts.spentUsd?.() ?? null;
+    // Only clean warm searches are timed into query_ms: a degraded repeat ran a different search path.
+    const cleanLatencies: number[] = [];
+    let changed = 0;
+    let failures = 0;
+    let searches = 0;
+    let excluded = 0;
+    const degradedReasons: Record<string, number> = {};
+    for (let pass = 0; pass < opts.warmPasses; pass++) {
+      for (const [index, probe] of probes.entries()) {
+        const row = perQuery[index]!;
+        const cursor = degradationCursor(hooks, state);
+        let ms: number | undefined;
+        let threw = false;
+        try {
+          const tq = Date.now();
+          const results: RankedDoc[] = await adapter.query(sanitizeQuery(probe.q), state);
+          ms = Date.now() - tq;
+          (row.warm_latency_ms ??= []).push(ms);
+          const ids = results.slice(0, TOP_K).map(r => r.page_id).join('\n');
+          if (ids !== row.ranked_pages.map(r => r.page_id).join('\n')) changed += 1;
+        } catch (err) {
+          // A budget-ledger refusal stops the run like any other paid request; it is not a failed repeat query.
+          if (err instanceof BudgetExceededError) throw err;
+          failures += 1;
+          threw = true;
+        }
+        searches += 1;
+        const degradation = searchDegradation(hooks, state, cursor, threw);
+        degradedSignal ??= degradation.signal;
+        const flag = degradedFields(degradation.reasons);
+        (row.warm_searches ??= []).push({ pass, ...(ms !== undefined ? { latency_ms: ms } : {}), ...flag });
+        if (flag.degraded) {
+          excluded += 1;
+          for (const reason of degradation.reasons) degradedReasons[reason] = (degradedReasons[reason] ?? 0) + 1;
+        } else if (ms !== undefined) {
+          cleanLatencies.push(ms);
+        }
+      }
+    }
+    const spentAfterWarm = opts.spentUsd?.() ?? null;
+    warm = {
+      passes: opts.warmPasses, query_ms: phaseStats(cleanLatencies, { start: null, afterInit: null, end: null }, 0).query_ms,
+      searches, clean_searches: cleanLatencies.length, warm_excluded_degraded: excluded, degraded_reasons: degradedReasons,
+      degraded_signal: degradedSignal ?? 'query_error_only',
+      top5_changed: changed, failures,
+      cost_usd: spentBeforeWarm !== null && spentAfterWarm !== null ? spentAfterWarm - spentBeforeWarm : null,
+    };
+  }
 
   const all = finalizeAccum(overall);
   return {
@@ -1077,6 +1346,9 @@ export async function scoreAdapter(
     byTemplate: all.byTemplate,
     probesScored: probes.length,
     wallMs: Date.now() - t0,
+    phase,
+    ...(warm ? { warm } : {}),
+    degraded_signal: degradedSignal ?? 'query_error_only',
     per_query: perQuery,
     ...(opts.split ? {
       splits: {
@@ -1091,6 +1363,9 @@ export async function scoreAdapter(
     ...(gatewayAfterInit ? { gatewayAfterInit } : {}),
     ...(observed ? { observed } : {}),
   };
+  } finally {
+    if (adapter.teardown) await adapter.teardown(state);
+  }
 }
 
 // ─── Runner ───────────────────────────────────────────────────────
@@ -1108,7 +1383,7 @@ export interface AdapterPlan {
  * default mid-run — the exact confound behind the unreproducible voyage-space
  * receipt). Both gbrain-backed arms get the same search pins.
  */
-export function buildAdapters(run: { embedder: EmbedderConfig; searchConfig: Record<string, string>; stubEmbed?: boolean }): AdapterPlan[] {
+export function buildAdapters(run: { embedder: EmbedderConfig; searchConfig: Record<string, string>; stubEmbed?: boolean; engine?: { kind: EvalEngineKind; pgAdminUrl?: string }; productRoot?: string }): AdapterPlan[] {
   const shootout: EvalAdapterConfig = {
     embedder: run.embedder.model,
     dim: run.embedder.dims,
@@ -1122,6 +1397,8 @@ export function buildAdapters(run: { embedder: EmbedderConfig; searchConfig: Rec
         embeddingModel: run.embedder.model,
         embeddingDimensions: run.embedder.dims,
         expectStubTransport: run.stubEmbed === true,
+        ...(run.engine ? { engine: run.engine } : {}),
+        ...(run.productRoot ? { productRoot: run.productRoot } : {}),
       }),
       initConfig: {},
     },
@@ -1129,6 +1406,15 @@ export function buildAdapters(run: { embedder: EmbedderConfig; searchConfig: Rec
     { adapter: new RipgrepBm25Adapter(), initConfig: {} },
     { adapter: new VectorOnlyAdapter(), initConfig: { shootout } },
   ];
+}
+
+/**
+ * Adapters that run only when named with --adapter, never in the default
+ * all-adapter run, so the standard scorecard and its verdict are unchanged.
+ * vector-rerank: vectors plus gbrain's reranker (September 28 audit, B2).
+ */
+export function buildOptInAdapters(run: { embedder: EmbedderConfig }): AdapterPlan[] {
+  return [{ adapter: new VectorRerankAdapter(), initConfig: { shootout: { embedder: run.embedder.model, dim: run.embedder.dims, searchMode: CAT13_SEARCH_MODE } satisfies EvalAdapterConfig } }];
 }
 
 /** Adapters whose retrieval runs through gbrain's hybridSearch (the pins apply to these). */
@@ -1178,6 +1464,32 @@ export interface Cat13Options {
   tuningConcepts?: number;
   holdoutConcepts?: number;
   seed?: number;
+  /** Corpus directory in world-v1's format; default eval/data/world-v1. */
+  corpusDir?: string;
+  /** Paid-run budget (--budget-usd, --budget-ledger, --program-cap-usd); defaults to the BRAINBENCH_* env vars. */
+  budget?: BudgetOptions;
+  /** Preregistration attested (pushed, unedited) before the first paid request; recorded in the receipt. */
+  preregistration?: string;
+  /** Override the registry's cost estimate for this run (must not exceed --budget-usd). */
+  estimateUsd?: number;
+  /**
+   * Storage engine for the gbrain arm (GBRAIN_EVAL_ENGINE=pglite|postgres|rust). Unset: the in-memory PGLite
+   * brain, as before. The other arms keep their own brains; the receipt records which arm the engine applies to.
+   */
+  engine?: EvalEngineKind;
+  /** Postgres admin URL for engine=postgres (--pg-url, else LIFECYCLE_PG_URL); a scratch database is made per run. */
+  pgUrl?: string;
+  /**
+   * Content-addressed embedding cache (--embed-cache <sqlite path>). Every embed goes through it, so repeated runs
+   * and different engines see byte-identical vectors; misses are paid through the budget ledger as before.
+   */
+  embedCache?: string;
+  /** --embed-cache-only: a cache miss fails that embedding instead of calling the provider, so it spends nothing. */
+  embedCacheOnly?: boolean;
+  /** Unscored repeat passes timed after the scored pass, for warm-cache latency (--warm-passes N, 0-10). */
+  warmPasses?: number;
+  /** `<checkout>[@ref]` of the gbrain build the gbrain arm measures (--gbrain, else GBRAIN_UNDER_TEST); unset, the pinned gbrain. */
+  gbrain?: string;
 }
 
 export const DEFAULT_TUNING_CONCEPTS = 20;
@@ -1187,6 +1499,19 @@ function parseNonNegativeInt(raw: string, flag: string): number {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) throw new Error(`${flag} must be a non-negative integer, got '${raw}'`);
   return n;
+}
+
+/** `loopback` when the Postgres admin URL points at this machine, else `remote`; the receipt never names the host. */
+export function postgresServerKind(url: string): 'loopback' | 'remote' | 'unparsed' {
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return 'unparsed'; }
+  // A `?host=/path` socket directory or an empty host means a Unix socket on this machine.
+  const hostParam = parsed.searchParams.get('host');
+  if (hostParam?.startsWith('/')) return 'loopback';
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (host === '' || host === 'localhost' || host === '0.0.0.0' || host === '::1' || host === '::') return 'loopback';
+  // IPv4 loopback, plain or IPv4-mapped IPv6 (the URL parser writes ::ffff:127.0.0.1 as ::ffff:7f00:1).
+  return /^127\./.test(host) || /^::ffff:(127\.|7f[0-9a-f]{2}:)/.test(host) ? 'loopback' : 'remote';
 }
 
 /**
@@ -1199,6 +1524,7 @@ export function parseCat13Argv(
   env: Record<string, string | undefined> = process.env,
 ): Cat13Options {
   const opts: Cat13Options = {};
+  const budgetArgv: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const eq = arg.indexOf('=');
@@ -1229,17 +1555,49 @@ export function parseCat13Argv(
       case '--tuning-concepts': opts.tuningConcepts = parseNonNegativeInt(value(), '--tuning-concepts'); break;
       case '--holdout-concepts': opts.holdoutConcepts = parseNonNegativeInt(value(), '--holdout-concepts'); break;
       case '--seed': opts.seed = parseNonNegativeInt(value(), '--seed'); break;
+      case '--corpus-dir': opts.corpusDir = value(); break;
+      case '--preregistration': opts.preregistration = value(); break;
+      case '--pg-url': opts.pgUrl = value(); break;
+      case '--embed-cache': opts.embedCache = value(); break;
+      case '--embed-cache-only': opts.embedCacheOnly = true; break;
+      case '--gbrain': opts.gbrain = value(); break;
+      case '--warm-passes': {
+        const n = parseNonNegativeInt(value(), '--warm-passes');
+        if (n > 10) throw new Error(`--warm-passes must be 0 to 10, got ${n}`);
+        opts.warmPasses = n;
+        break;
+      }
+      case '--estimate-usd': {
+        const raw = value();
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n <= 0) throw new Error(`--estimate-usd must be a positive number of dollars, got '${raw}'`);
+        opts.estimateUsd = n;
+        break;
+      }
+      case '--budget-usd': case '--budget-ledger': case '--budget-run-id': case '--program-cap-usd': {
+        const flagValue = value();
+        opts.budget = budgetOptionsFrom([...budgetArgv, flag, flagValue], env);
+        budgetArgv.push(flag, flagValue);
+        break;
+      }
       default:
         throw new Error(
           `unknown argument '${arg}'. Known: --stub-embed --allow-skip --adapter <name> `
           + `--embedding-model <provider:model> --embedding-dims <N> --reranker on|off --autocut on|off `
           + `--expansion-variant-budget <b> --keyword-arm-confidence-floor <f|off> `
           + `--search-pin <search.key>=<value> (repeatable; generic pass-through — gbrain ignores unknown search.* keys silently) `
-          + `--tuning-concepts <N> --holdout-concepts <M> --seed <N>`,
+          + `--tuning-concepts <N> --holdout-concepts <M> --seed <N> --budget-usd <dollars> --budget-ledger <path> --budget-run-id <id> --program-cap-usd <dollars> `
+          + `--pg-url <admin url> --embed-cache <sqlite path> --embed-cache-only --warm-passes <N> --gbrain <checkout>[@ref] (engine: GBRAIN_EVAL_ENGINE=pglite|postgres|rust)`,
         );
     }
   }
   if (env.CAT13_STUB_EMBED === '1') opts.stubEmbed = true;
+  const engine = requestedEvalEngine(env);
+  if (engine) opts.engine = engine;
+  if (opts.pgUrl === undefined && env.LIFECYCLE_PG_URL) opts.pgUrl = env.LIFECYCLE_PG_URL;
+  if (opts.gbrain === undefined && env.GBRAIN_UNDER_TEST) opts.gbrain = env.GBRAIN_UNDER_TEST;
+  if (opts.embedCache !== undefined && opts.stubEmbed) throw new Error('--embed-cache caches live provider vectors; it does not apply to --stub-embed');
+  if (opts.embedCacheOnly && opts.embedCache === undefined) throw new Error('--embed-cache-only needs --embed-cache <sqlite path>');
   return opts;
 }
 
@@ -1255,13 +1613,21 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
   const reportsDir = opts.reportsDir ?? join(process.cwd(), 'eval/reports');
   const receiptFile = receiptPath(CATEGORY, reportsDir);
   const log = opts.quiet ? (_: string) => {} : (s: string) => console.log(s);
+  const ctx: GateRunnerContext = {
+    gut: resolveGbrainUnderTest(opts.gbrain ?? null), kind: opts.engine ?? 'pglite', requested: opts.engine ?? null, ...(opts.pgUrl ? { pgAdminUrl: opts.pgUrl } : {}),
+  };
+  const gutGateway = await importGbrain<GatewayModule>(ctx.gut, 'src/core/ai/gateway.ts');
+  // The comparison arms embed through the pinned gateway and the gbrain arm through the build's; one module when they are the same.
+  const gateways = [...new Set<GatewayModule>([pinnedGateway, gutGateway])];
+  const { loadOverridesFromConfig, resolveSearchMode, KNOBS_HASH_VERSION } = await importGbrain<typeof SearchMode>(ctx.gut, 'src/core/search/mode.ts');
 
   const baseReceipt = (): Pick<Receipt, 'schema_version' | 'benchmark_version' | 'category' | 'gbrain_version' | 'gbrain_pin' | 'started_at' | 'finished_at'> => ({
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: CATEGORY,
-    gbrain_version: gbrainVersion(),
+    gbrain_version: ctx.gut.overlay ? ctx.gut.version : gbrainVersion(),
     gbrain_pin: gbrainPin(),
+    ...gateRunnerReceiptFields(ctx),
     started_at: startedAt,
     finished_at: new Date().toISOString(),
   });
@@ -1317,7 +1683,17 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
       extra_search_pins: Object.keys(extraPins).length > 0 ? extraPins : null,
     },
     search_pins: searchConfig,
+    engine: {
+      kind: opts.engine ?? 'pglite',
+      selected_by: opts.engine ? 'GBRAIN_EVAL_ENGINE' : 'default (in-memory PGLite)',
+      applies_to: ['gbrain'],
+      // Receipts are public: record only whether the server was local, never its host name or address.
+      ...(opts.engine === 'postgres' ? { postgres_server: opts.pgUrl ? postgresServerKind(opts.pgUrl) : null } : {}),
+    },
+    embed_cache: opts.embedCache ? { file: basename(opts.embedCache), stats: embedCache?.stats ?? null } : null,
+    warm_passes: opts.warmPasses ?? 0,
   });
+  let embedCache: EmbeddingCache | null = null;
 
   const skipped = (reason: string): Cat13RunResult => {
     const receipt: Receipt = {
@@ -1359,7 +1735,8 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
   }
 
   const targetProbes = opts.targetProbes ?? resolveTargetProbes();
-  const corpusDir = join(import.meta.dir, '..', 'data', 'world-v1');
+  // A corpus directory in world-v1's format (for example a hub-world-gen output) replaces world-v1; probes and gold come from its concept pages.
+  const corpusDir = opts.corpusDir ?? join(import.meta.dir, '..', 'data', 'world-v1');
   const pages = loadCorpus(corpusDir);
   const { probes, gradesByQuery } = buildProbes(pages, targetProbes);
   if (probes.length === 0) {
@@ -1367,13 +1744,87 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
     // (audit retrieval-cats-13). Now it is a hard error.
     throw new Error('buildProbes produced 0 probes — refusing to score an empty run');
   }
+  // Evaluator-side gold from a separate read of the corpus (plan amendment 6):
+  // the probes handed to adapters must be exactly the probes it labels.
+  const { loadCat13Gold } = await import('./evaluator/cat13-gold-loader.ts');
+  const gold = loadCat13Gold(corpusDir, targetProbes);
+  assertCat13Alignment(gold, probes);
+  if (gold.fingerprint !== cat13GoldFromProbes(probes, gradesByQuery).fingerprint) throw new Error('cat13 gold from the separate loader differs from the runner\'s grades');
 
   const conceptSlugs = pages.filter(p => p.slug.startsWith('concepts/')).map(p => p.slug);
   const split = splitConcepts(conceptSlugs, tuningN, holdoutN, splitSeed);
   const subsetCounts: Record<ProbeSubset, number> = { tuning: 0, holdout: 0, mixed: 0, unassigned: 0 };
   for (const p of probes) subsetCounts[probeSubset(p, split)] += 1;
 
-  ensureGateway(stubEmbed, embedder);
+  // Live embeds go through the budget ledger, which refuses to start without
+  // --budget-usd; the hermetic stub makes no provider request.
+  // --embed-cache installs the real provider transport; stub mode skips the paid-request guard, so the two never mix.
+  if (opts.embedCache !== undefined && stubEmbed) throw new Error('--embed-cache caches live provider vectors; it does not apply to --stub-embed');
+  // Refuse an engine that cannot run before any paid request: Postgres without a URL or that cannot make a scratch
+  // database, Rust in a build without the engine or with no loadable addon. The skipped receipt is written like any other.
+  if (opts.engine) {
+    const refused = (e: EvalEngineUnavailable): Cat13RunResult => {
+      const receipt: Receipt = { ...baseReceipt(), run_status: 'skipped', skip_reason: `engine_refused: ${e.reason}`, n_total: 0, n_scored: 0, completion_rate: 0, errors: [], publishable: false, resolved_config: cellConfig() };
+      writeReceipt(receiptFile, receipt);
+      // The detail (it can name a database role or server) goes to stderr only; the public receipt keeps the reason code.
+      console.error(evalEngineRefusalMessage(e, 'cat13', { skippedReceipt: receiptFile }));
+      return { receipt, results: [], exitCode: EVAL_ENGINE_REFUSED_EXIT };
+    };
+    try {
+      if (opts.engine === 'postgres') {
+        if (!opts.pgUrl) throw new EvalEngineUnavailable('postgres', 'postgres_url_missing', 'engine=postgres needs --pg-url or LIFECYCLE_PG_URL');
+        try {
+          // Bring the schema up in the preflight too, so a server without pgvector refuses here, before the other arms pay.
+          const probe = await openScratchEvalEngine({ gut: ctx.gut, kind: 'postgres', label: 'cat13_preflight', pgAdminUrl: opts.pgUrl, initSchema: true });
+          await probe.close();
+        } catch (e) {
+          if (e instanceof EvalEngineUnavailable) throw e;
+          throw new EvalEngineUnavailable('postgres', 'postgres_unreachable', `Could not open a scratch Postgres brain with gbrain's schema (the server needs pgvector): ${(e as Error).message}`);
+        }
+      } else {
+        await preflightGateEngine(ctx);
+      }
+    } catch (e) {
+      if (!(e instanceof EvalEngineUnavailable)) throw e;
+      return refused(e);
+    }
+  }
+
+  let paid: { run: BudgetRun; guard: PaidRequestGuard } | null = null;
+  const attestation = !stubEmbed && opts.preregistration ? attestPreregistration(opts.preregistration) : null;
+  if (!stubEmbed) {
+    try {
+      // Each warm pass repeats every live query embed, so the registry estimate scales with 1 + warmPasses.
+      const registryEstimate = registryEntry('concept-search')!.cost_estimate.usd;
+      const estimateUsd = opts.estimateUsd ?? (registryEstimate === null ? null : registryEstimate * (1 + (opts.warmPasses ?? 0)));
+      paid = startPaidRun(CATEGORY, { ...(opts.budget ?? budgetOptionsFrom([])), estimateUsd });
+    } catch (error) {
+      if (error instanceof BudgetExceededError) return skipped(`budget: ${error.message}`);
+      throw error;
+    }
+  }
+  const settlePaid = (receipt: Receipt) => {
+    if (!paid) return;
+    paid.guard.uninstall();
+    const spend = paid.run.close();
+    paid = null;
+    receipt.cost = receiptCost(spend);
+    if (attestation) receipt.preregistration_attestation = attestation;
+    receipt.delivered_tokens = { tokens: spend.input_tokens, basis: 'provider-reported input tokens of every paid embedding request, from the budget ledger' };
+  };
+
+  try {
+  for (const gateway of gateways) ensureGateway(stubEmbed, embedder, gateway);
+  if (opts.embedCache) {
+    // The real transport is the AI SDK embedMany that each gbrain itself resolves (its provider model objects must
+    // match its own `ai` version), wrapped so cached vectors return without a request. Both share one cache.
+    embedCache = new EmbeddingCache(opts.embedCache, `${embedder.model}@${embedder.dims}`);
+    for (const [gateway, root] of new Map<GatewayModule, string>([[pinnedGateway, resolveGbrainUnderTest(null).root], [gutGateway, ctx.gut.root]])) {
+      const { embedMany } = await import(createRequire(join(root, 'package.json')).resolve('ai')) as { embedMany: (p: unknown) => Promise<{ embeddings: number[][]; usage?: unknown }> };
+      const transport = opts.embedCacheOnly ? async () => { throw new Error('--embed-cache-only: an embedding was not in the cache'); } : (p: unknown) => embedMany(p);
+      gateway.__setEmbedTransportForTests(makeCachingTransport(transport, embedCache!) as unknown as Parameters<GatewayModule['__setEmbedTransportForTests']>[0]);
+    }
+  }
 
   log(`# BrainBench Cat 13 — Conceptual Recall\n`);
   log(`Generated: ${new Date().toISOString().replace(/\..*$/, '')}`);
@@ -1391,8 +1842,11 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
   }
   log('');
 
-  const allPlans = buildAdapters({ embedder, searchConfig, stubEmbed });
-  const plans = opts.only ? allPlans.filter(p => p.adapter.name === opts.only) : allPlans;
+  const standardPlans = buildAdapters({
+    embedder, searchConfig, stubEmbed, ...(opts.engine ? { engine: { kind: opts.engine, pgAdminUrl: opts.pgUrl } } : {}), ...(ctx.gut.overlay ? { productRoot: ctx.gut.root } : {}),
+  });
+  const allPlans = [...standardPlans, ...buildOptInAdapters({ embedder })];
+  const plans = opts.only ? allPlans.filter(p => p.adapter.name === opts.only) : standardPlans;
   if (plans.length === 0) {
     throw new Error(`--adapter ${opts.only} matches none of: ${allPlans.map(p => p.adapter.name).join(', ')}`);
   }
@@ -1405,7 +1859,11 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
   for (const { adapter: a, initConfig } of plans) {
     log(`- ${a.name} ...`);
     try {
-      const r = await scoreAdapter(a, pages, probes, gradesByQuery, acc, { initConfig, split });
+      const run = paid?.run;
+      const r = await scoreAdapter(a, pages, probes, gradesByQuery, acc, {
+        initConfig, split, gold, ...(opts.warmPasses ? { warmPasses: opts.warmPasses } : {}), ...(run ? { spentUsd: () => run.summary().actual_usd } : {}),
+        ...(a.name === 'gbrain' ? { gateway: gutGateway } : {}),
+      });
       if (GBRAIN_BACKED_ADAPTERS.has(a.name)) {
         const failures = observedSearchFailures(r.observed, probes.length);
         if (failures.length) {
@@ -1417,6 +1875,10 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
         }
       }
       log(`  done (${(r.wallMs / 1000).toFixed(1)}s). nDCG@5=${(r.ndcg5 * 100).toFixed(1)}%, P@5(graded)=${(r.p5_graded * 100).toFixed(1)}%, P@1(strict)=${(r.p1_strict * 100).toFixed(1)}%`);
+      if (r.warm) {
+        const q = r.warm.query_ms;
+        log(`  warm: ${r.warm.passes} pass(es), ${r.warm.clean_searches}/${r.warm.searches} clean searches timed${q ? `, p50=${q.p50}ms p95=${q.p95}ms` : ''}; warm_excluded_degraded=${r.warm.warm_excluded_degraded} (signal: ${r.warm.degraded_signal})`);
+      }
       if (r.gatewayAfterInit && (r.gatewayAfterInit.model !== embedder.model || r.gatewayAfterInit.dims !== embedder.dims)) {
         // The adapter reconfigured the gateway away from the run's embedder:
         // its numbers are in a different embedding space than the other arms.
@@ -1426,7 +1888,7 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
         }
         log(`  EMBEDDER DRIFT: ${r.gatewayAfterInit.model}@${r.gatewayAfterInit.dims} != ${embedder.model}@${embedder.dims}`);
       }
-      if (pins.reranker === 'on' && GBRAIN_BACKED_ADAPTERS.has(a.name) && r.observed
+      if ((a.name === 'vector-rerank' || (pins.reranker === 'on' && GBRAIN_BACKED_ADAPTERS.has(a.name))) && r.observed
         && r.observed.queries > 0 && (r.observed.rerank_failed_queries ?? 0) > 0) {
         // Same shape as longmemeval's rerank_missing_score: the pin said
         // "reranker on" but no result carried a rerank_score — the fail-open
@@ -1457,6 +1919,9 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
       }
       results.push(r);
     } catch (err) {
+      // An input allowlist violation means gold or unlisted data was about to
+      // reach an adapter: the whole run is void, not one arm.
+      if (err instanceof InputAllowlistError) throw err;
       // init/teardown failure: the whole arm is gone (missing dependency or
       // harness bug), excluded from means and capped.
       for (const p of probes) acc.error(`${a.name}:${p.q.id}`, 'harness', `adapter init/teardown failed: ${String(err)}`);
@@ -1512,6 +1977,16 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
   }
   log(`\nMixed-target probes (gold names concepts from both sets) are excluded from both subsets: ${subsetCounts.mixed}. Unassigned (targets outside both sets): ${subsetCounts.unassigned}.`);
   log(`Held-out concepts: ${split.holdout.join(', ')}`);
+  log(`\n## Conceptual probes vs lexical control (A-14)\n`);
+  log(`Lexical-control templates copy the target page's own title, description or body phrases: ${[...GOLD_TEXT_TEMPLATES].join(', ')}. Conceptual probes use hand-authored synonyms or company neighborhoods.\n`);
+  log(`| Adapter | Subset | Conceptual n | Conceptual nDCG@5 | Conceptual P@1 | Lexical-control n | Lexical-control nDCG@5 | Lexical-control P@1 |`);
+  log(`|---------|--------|--------------|-------------------|----------------|-------------------|------------------------|---------------------|`);
+  for (const r of results) {
+    for (const subset of [undefined, 'holdout'] as const) {
+      const c = scoreByProbeClass(r.per_query, subset);
+      log(`| ${r.name.padEnd(16)} | ${subset === 'holdout' ? 'held-out' : 'all'} | ${c.conceptual.count} | ${(c.conceptual.ndcg5 * 100).toFixed(1)}% | ${(c.conceptual.p1_strict * 100).toFixed(1)}% | ${c.lexical_control.count} | ${(c.lexical_control.ndcg5 * 100).toFixed(1)}% | ${(c.lexical_control.p1_strict * 100).toFixed(1)}% |`);
+    }
+  }
   logTemplateTable('Per-template nDCG@5 — tuning concepts', r => r.splits?.tuning.byTemplate, templateCountsFor('tuning'));
   logTemplateTable('Per-template nDCG@5 — held-out concepts (decision set)', r => r.splits?.holdout.byTemplate, templateCountsFor('holdout'));
 
@@ -1530,7 +2005,7 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
     log(`- Arm-confidence floor (Phase E2): search.keyword_arm_confidence_floor=${floorPin} on the gbrain-backed adapters — keyword + title lists fuse at half weight when the keyword arm's margin_ratio is below the floor (non-relational queries with a voting text vector arm). Per-adapter stamped / down-weighted query counts are in the receipt's observed_by_adapter.`);
   }
   if (Object.keys(extraPins).length > 0) {
-    log(`- Generic pins (--search-pin): ${Object.entries(extraPins).map(([k, v]) => `${k}=${v}`).join(', ')} on the gbrain-backed adapters — pass-through engine.setConfig entries. gbrain ignores unknown search.* keys silently, so confirm each key exists in the linked gbrain (${gbrainVersion()}) before reading this arm.`);
+    log(`- Generic pins (--search-pin): ${Object.entries(extraPins).map(([k, v]) => `${k}=${v}`).join(', ')} on the gbrain-backed adapters — pass-through engine.setConfig entries. gbrain ignores unknown search.* keys silently, so confirm each key exists in the linked gbrain (${ctx.gut.version}) before reading this arm.`);
   }
   log(`- No gold data passed to adapters; PublicPage/PublicQuery sealed at the boundary.`);
 
@@ -1545,7 +2020,7 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
     probes: subsetCounts,
   };
 
-  const reportFile = join(reportsDir, CATEGORY, 'report.json');
+  const reportFile = join(dirname(receiptFile), 'report.json');
   mkdirSync(dirname(reportFile), { recursive: true });
   writeFileSync(reportFile, JSON.stringify({
     ran_at: startedAt,
@@ -1565,7 +2040,7 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
 
   // Leave the process-global gateway the way the other runners do: a stub
   // installed by ensureGateway must not leak into a later file's live run.
-  if (stubEmbed) __setEmbedTransportForTests(null);
+  if (stubEmbed || embedCache) for (const gateway of gateways) gateway.__setEmbedTransportForTests(null);
 
   const resolvedConfig: Record<string, unknown> = {
     top_k: TOP_K,
@@ -1580,6 +2055,13 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
     search_config_by_adapter: Object.fromEntries(results.map(r => [r.name, r.resolvedConfig ?? null])),
     observed_by_adapter: Object.fromEntries(results.map(r => [r.name, r.observed ?? null])),
     execution_incomplete: executionIncomplete,
+    evaluator: {
+      gold_store: gold.toJSON(),
+      gold_loader: 'separate corpus read (eval/runner/evaluator/cat13-gold-loader.ts), aligned id for id and text for text',
+      reference_scorer: REFERENCE_SCORER_VERSION,
+      input_allowlist: CAT13_BOUNDARIES,
+      isolation: 'in-process: adapters receive allowlisted plain data only; no process sandbox',
+    },
     concept_split: conceptSplitRecord,
     adapters_run: results.map(r => r.name),
   };
@@ -1590,6 +2072,9 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
       p5_graded: r.p5_graded,
       p1_strict: r.p1_strict,
       wall_ms: r.wallMs,
+      ...(r.phase ? { phase: r.phase } : {}),
+      ...(r.warm ? { warm: r.warm } : {}),
+      degraded_signal: r.degraded_signal,
       tuning: subsetRow(r.splits?.tuning),
       holdout: subsetRow(r.splits?.holdout),
     })),
@@ -1599,6 +2084,11 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
       holdout: r.splits?.holdout.byTemplate ?? null,
     }])),
     template_counts: templateCounts,
+    gold_text_templates: [...GOLD_TEXT_TEMPLATES],
+    by_probe_class: Object.fromEntries(results.map(r => [r.name, {
+      all: scoreByProbeClass(r.per_query),
+      holdout: scoreByProbeClass(r.per_query, 'holdout'),
+    }])),
     per_query: Object.fromEntries(results.map(r => [r.name, r.per_query])),
     report_file: reportFile,
   };
@@ -1615,12 +2105,13 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
       resolved_config: resolvedConfig,
       data,
     };
+    settlePaid(receipt);
     writeReceipt(receiptFile, receipt);
     console.error(`[cat13] RUN INVALID — ${executionIncomplete ? 'search execution incomplete' : `infra error rate ${(summary.infra_error_rate * 100).toFixed(1)}% over cap`}`);
     return { receipt, results, exitCode: 3 };
   }
 
-  const fullStandardRun = !opts.only && results.length === allPlans.length;
+  const fullStandardRun = !opts.only && results.length === plans.length;
   const verdict = computeCat13Verdict(results, { stubEmbed, fullStandardRun });
 
   const receipt: Receipt = {
@@ -1635,10 +2126,20 @@ export async function runCat13(opts: Cat13Options = {}): Promise<Cat13RunResult>
     resolved_config: resolvedConfig,
     data,
   };
+  settlePaid(receipt);
   writeReceipt(receiptFile, receipt);
   log(`\n[cat13] run_status=completed verdict=${verdict} n_scored=${summary.n_scored}/${summary.n_total}`);
 
   return { receipt, results, exitCode: verdict === 'fail' ? 1 : 0 };
+  } finally {
+    paid?.guard.uninstall();
+    paid?.run.close();
+    // The caching transport wraps a live provider: never leave it installed after an early throw.
+    if (embedCache) {
+      for (const gateway of gateways) gateway.__setEmbedTransportForTests(null);
+      embedCache.close();
+    }
+  }
 }
 
 // ─── CLI ──────────────────────────────────────────────────────────

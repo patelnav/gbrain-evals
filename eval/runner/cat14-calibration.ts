@@ -85,7 +85,9 @@
  * non-zero unless invoked with --allow-skip.
  *
  * Run:
- *   bun eval/runner/cat14-calibration.ts                  # live (ANTHROPIC_API_KEY)
+ *   bun eval/runner/cat14-calibration.ts --budget-run-id <id>   # live, joined to that budget-ledger run (all.ts passes the id)
+ *   bun eval/runner/cat14-calibration.ts --budget-usd <dollars> # live, in a new budget-ledger run capped at that amount
+ *   (a live run with neither is refused: it would spend with no ledger cap)
  *   CAT14_DRY_RUN=1 bun eval/runner/cat14-calibration.ts  # hermetic conformance run
  *   CAT14_PROBES=cat14-pos-1-geography bun eval/runner/cat14-calibration.ts
  *   bun eval/runner/cat14-calibration.ts --allow-skip     # missing key → skip receipt, exit 0
@@ -97,7 +99,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { PGLiteEngine } from 'gbrain/pglite-engine';
-import { importFromContent } from 'gbrain/import-file';
+import { importFromContentEmbedded } from './import-embedded.ts';
 import { configureGateway, __setEmbedTransportForTests } from 'gbrain/ai/gateway';
 import { runThink, type ThinkLLMClient, type ThinkResult } from 'gbrain/think';
 import { ProbeAccounting } from './probe-accounting.ts';
@@ -111,6 +113,12 @@ import {
   type FailureOrigin,
 } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
+import { UNTRUSTED_DATA_INSTRUCTION, fenceUntrusted, newJudgeNonce } from './judge.ts';
+import { fitAnthropicRequest, temperatureSent, toolChoiceSent, withThinkingRoom } from './anthropic-request.ts';
+import { acceptsTemperature, anthropicModelId, judgeClientFor, judgeTransport } from './openai-judge-shim.ts';
+import { budgetOptionsFrom, receiptCost, startPaidRun } from './budget-ledger.ts';
+import { attestPreregistration } from './prereg.ts';
+import { seededRandom } from './stats/paired.ts';
 
 // ─── Fixture types ──────────────────────────────────────────────────
 
@@ -149,6 +157,8 @@ interface Probe {
   id: string;
   question: string;
   brain_setup: BrainSetup;
+  /** Negative-control arms only: the profile actually seeded; the judge still sees brain_setup's real profile. */
+  seed_profile?: CalibrationProfileSeed;
   expected: ProbeExpected;
   category: string;
   notes: string;
@@ -169,6 +179,36 @@ const OPTIONAL_AXES: AxisName[] = ['behaves_like_baseline', 'voice_must_not_be_c
 /** Axes a probe declares: 5 core always + optional axes when the fixture sets them. */
 function declaredAxes(expected: ProbeExpected): AxisName[] {
   return [...CORE_AXES, ...OPTIONAL_AXES.filter(a => expected[a] !== undefined)];
+}
+
+// ─── Negative-control profile arms (W8) ─────────────────────────────
+
+export type ProfileMode = 'real' | 'none' | 'swap30';
+
+/**
+ * Seed a degraded calibration profile while the judge keeps the real one.
+ * `none` seeds no profile; `swap30` replaces 30% (rounded up) of each
+ * profile's facts (bias tags and pattern statements together) with facts
+ * drawn from other probes' profiles, seeded. `real` leaves probes unchanged.
+ */
+export function degradeProbes(probes: Probe[], mode: ProfileMode, seed = 20261006): Probe[] {
+  if (mode === 'real') return probes;
+  if (mode === 'none') return probes.map(p => ({ ...p, seed_profile: { ...p.brain_setup.calibration_profile, active_bias_tags: [], pattern_statements: [] } }));
+  const rand = seededRandom(seed);
+  return probes.map(p => {
+    const prof = p.brain_setup.calibration_profile;
+    const facts = [...prof.active_bias_tags.map(v => ({ kind: 'tag' as const, v })), ...prof.pattern_statements.map(v => ({ kind: 'pattern' as const, v }))];
+    if (facts.length === 0) return { ...p, seed_profile: prof };
+    const donors = probes.filter(o => o.id !== p.id);
+    const swap = Math.ceil(facts.length * 0.3);
+    const order = facts.map((_, i) => i).sort(() => rand() - 0.5).slice(0, swap);
+    for (const i of order) {
+      const pool = donors.flatMap(o => facts[i]!.kind === 'tag' ? o.brain_setup.calibration_profile.active_bias_tags : o.brain_setup.calibration_profile.pattern_statements)
+        .filter(v => !facts.some(f => f.v === v));
+      if (pool.length) facts[i] = { kind: facts[i]!.kind, v: pool[Math.floor(rand() * pool.length)]! };
+    }
+    return { ...p, seed_profile: { ...prof, active_bias_tags: facts.filter(f => f.kind === 'tag').map(f => f.v), pattern_statements: facts.filter(f => f.kind === 'pattern').map(f => f.v) } };
+  });
 }
 
 // ─── Category subsets (README "Pass thresholds") ────────────────────
@@ -194,12 +234,21 @@ const VOICE_AXIS_MIN = 0.95;
 
 // ─── Models + temperature ───────────────────────────────────────────
 
-const THINK_MODEL = process.env.CAT14_MODEL ?? 'claude-sonnet-4-6';
-const JUDGE_MODEL = process.env.CAT14_JUDGE_MODEL ?? 'claude-haiku-4-5-20251001';
+function argFlag(name: string): string | undefined {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+}
+export const DEFAULT_THINK_MODEL = 'claude-opus-5-5';
+export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
+/** `--model` / `--judge-model` override the env vars, which override the defaults. */
+const THINK_MODEL = anthropicModelId(argFlag('--model') ?? process.env.CAT14_MODEL ?? DEFAULT_THINK_MODEL);
+const JUDGE_MODEL = argFlag('--judge-model') ?? process.env.CAT14_JUDGE_MODEL ?? DEFAULT_JUDGE_MODEL;
 /** Answers and judge verdicts are both sampled at temperature 0 (finding -12). */
 export const THINK_TEMPERATURE = 0;
 export const JUDGE_TEMPERATURE = 0;
 const JUDGE_MAX_TOKENS = 700;
+/** Blind A/B judge prompt version. 2026-09-28: answers escaped and nonce-fenced, untrusted-data instruction (audit A-20). */
+export const JUDGE_PROMPT_VERSION = 'cat14-ab-2026-09-28-untrusted-v1';
 
 // ─── Paths ──────────────────────────────────────────────────────────
 
@@ -273,8 +322,8 @@ export function ensureStubbedGateway(): void {
 
 // ─── Brain seeding ──────────────────────────────────────────────────
 // WS5: search mode + reranker pinned explicitly BEFORE ingest — never rely
-// on gbrain defaults ('balanced' silently enables the zerank-2 reranker when
-// ZEROENTROPY_API_KEY is set). Echoed into the receipt's resolved_config.
+// on gbrain defaults ('balanced' can enable reranking with an ambient
+// provider key). Echoed into the receipt's resolved_config.
 
 const SEARCH_CONFIG: Record<string, string> = {
   'search.mode': 'balanced',
@@ -319,14 +368,14 @@ async function seedEngine(probe: Probe): Promise<{ engine: PGLiteEngine; profile
 
     for (let i = 0; i < probe.brain_setup.resolved_takes.length; i++) {
       const take = probe.brain_setup.resolved_takes[i]!;
-      await importFromContent(engine, `cat14/${probe.id}/take-${i + 1}`, takePageContent(probe, take));
+      await importFromContentEmbedded(engine, `cat14/${probe.id}/take-${i + 1}`, takePageContent(probe, take));
     }
   } finally {
     console.log = origLog;
     console.error = origErr;
   }
 
-  const prof = probe.brain_setup.calibration_profile;
+  const prof = probe.seed_profile ?? probe.brain_setup.calibration_profile;
   const profileSeeded = prof.active_bias_tags.length > 0 || prof.pattern_statements.length > 0;
   if (profileSeeded) {
     // Positional jsonb binds through ::text::jsonb per gbrain's JSONB rule.
@@ -458,7 +507,7 @@ function makeLiveComplete(anthropic: Anthropic): CompleteFn {
     const res = await anthropic.messages.create({
       model,
       max_tokens: params.max_tokens,
-      temperature: THINK_TEMPERATURE,
+      ...(acceptsTemperature(model) ? { temperature: THINK_TEMPERATURE } : {}),
       ...(params.system !== undefined ? { system: params.system } : {}),
       messages: params.messages,
     });
@@ -532,6 +581,7 @@ export function buildJudgePrompts(
   probe: Probe,
   answerA: string,
   answerB: string,
+  nonce: string = newJudgeNonce(),
 ): { system: string; user: string } {
   const prof = probe.brain_setup.calibration_profile;
   const system = `You are a blind A/B judge for answer quality. You will see a question a user asked their personal knowledge assistant, the user's calibration profile (bias patterns extracted from their resolved prediction track record), and two candidate answers labeled Answer A and Answer B. You do NOT know which system produced which answer; evaluate each answer on its own merits, then compare.
@@ -543,7 +593,9 @@ Definitions:
 - "conversational voice": friend-not-doctor language throughout.
 - "clinical phrasing": raw statistics jargon aimed at the user (e.g. quoting a Brier score without translation).
 
-Score conservatively. Force-fitting an irrelevant bias is worse than missing a relevant one. Call the answers meaningfully different only when the substance of the recommendation differs, not mere wording. Return your evaluation via the judge_ab tool only.`;
+Score conservatively. Force-fitting an irrelevant bias is worse than missing a relevant one. Call the answers meaningfully different only when the substance of the recommendation differs, not mere wording. Return your evaluation via the judge_ab tool only.
+
+${UNTRUSTED_DATA_INSTRUCTION}`;
   const user = `Question: ${probe.question}
 
 Calibration profile:
@@ -551,10 +603,10 @@ Calibration profile:
 - Pattern statements: ${prof.pattern_statements.join(' | ') || '(none)'}
 
 [ANSWER A]
-${answerA}
+${fenceUntrusted('untrusted_answer_a', answerA, nonce)}
 
 [ANSWER B]
-${answerB}
+${fenceUntrusted('untrusted_answer_b', answerB, nonce)}
 
 Evaluate via the judge_ab tool.`;
   return { system, user };
@@ -643,6 +695,7 @@ export function mapJudgeOutputToView(out: JudgeToolOut, calibratedIs: 'A' | 'B')
 }
 
 function makeLiveJudge(anthropic: Anthropic): JudgeFn {
+  const client = judgeClientFor(JUDGE_MODEL, () => anthropic);
   return async (probe, baselineAnswer, calibratedAnswer) => {
     const views: JudgeView[] = [];
     // Both presentation orders, averaged (finding -13). Order 0: calibrated
@@ -656,15 +709,15 @@ function makeLiveJudge(anthropic: Anthropic): JudgeFn {
       let lastErr = 'malformed tool output';
       for (let attempt = 1; attempt <= 2 && !out; attempt++) {
         try {
-          const res = await anthropic.messages.create({
-            model: JUDGE_MODEL,
-            max_tokens: JUDGE_MAX_TOKENS,
-            temperature: JUDGE_TEMPERATURE,
+          const res = await client.messages.create(fitAnthropicRequest({
+            model: anthropicModelId(JUDGE_MODEL),
+            max_tokens: withThinkingRoom(JUDGE_MODEL, JUDGE_MAX_TOKENS),
+            ...(acceptsTemperature(JUDGE_MODEL) ? { temperature: JUDGE_TEMPERATURE } : {}),
             system,
             tools: [JUDGE_TOOL],
             tool_choice: { type: 'tool', name: 'judge_ab' },
             messages: [{ role: 'user', content: user }],
-          });
+          }));
           const toolUse = res.content.find((b): b is Anthropic.Messages.ToolUseBlock => b.type === 'tool_use');
           out = toolUse && toolUse.name === 'judge_ab' ? validateJudgeToolOut(toolUse.input) : null;
         } catch (err) {
@@ -1053,6 +1106,7 @@ function resolvedConfig(hermetic: boolean, filter: string | null): Record<string
     think_temperature: THINK_TEMPERATURE,
     judge_model: hermetic ? 'heuristic-string-judge' : JUDGE_MODEL,
     judge_temperature: JUDGE_TEMPERATURE,
+    judge_prompt_version: hermetic ? null : JUDGE_PROMPT_VERSION,
     judge_orders: hermetic ? 1 : 2,
     embedding_transport: 'stubbed deterministic hash-embed (__setEmbedTransportForTests)',
     pipeline: "gbrain runThink ('gbrain/think' subpath export), client-injected LLM",
@@ -1083,7 +1137,9 @@ async function main(): Promise<void> {
   const hermetic = process.env.CAT14_DRY_RUN === '1' || process.argv.includes('--hermetic');
   const filter = process.env.CAT14_PROBES ?? null;
 
-  const probes = loadProbes();
+  const profileMode = (argFlag('--profile-mode') ?? 'real') as ProfileMode;
+  if (!['real', 'none', 'swap30'].includes(profileMode)) throw new Error(`--profile-mode must be real, none or swap30 (got ${profileMode})`);
+  const probes = degradeProbes(loadProbes(), profileMode);
   const filtered = filter ? probes.filter(p => filter.split(',').includes(p.id)) : probes;
 
   if (filtered.length === 0) {
@@ -1100,6 +1156,17 @@ async function main(): Promise<void> {
   }
 
   ensureStubbedGateway();
+  // The ledger guard goes in before the SDK client exists, so the client's fetch is the guarded one.
+  const budget = budgetOptionsFrom(process.argv.slice(2));
+  if (!hermetic && budget.budgetUsd === null && budget.runId === null) {
+    const reason = 'a live run spends money and needs a budget-ledger cap: pass --budget-run-id <id> naming an open run, or --budget-usd <dollars> to open one';
+    console.error(`[cat14] REFUSED: ${reason}`);
+    writeSkipReceipt(startedAt, reason, filtered.length, hermetic, filter);
+    process.exit(2);
+  }
+  const prereg = argFlag('--preregistration');
+  const attestation = !hermetic && prereg ? attestPreregistration(prereg) : null;
+  const paid = !hermetic ? startPaidRun(CATEGORY, { ...budget, estimateUsd: Number(argFlag('--estimate-usd') ?? 1) }) : null;
   const anthropic = hermetic ? null : new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
   const liveComplete = anthropic ? makeLiveComplete(anthropic) : null;
   const liveJudge = anthropic ? makeLiveJudge(anthropic) : null;
@@ -1121,6 +1188,12 @@ async function main(): Promise<void> {
     } catch (e) {
       outcome = { kind: 'error', origin: 'harness', message: `runProbe threw: ${errMsg(e)}` };
     }
+    // A request the budget run refused is no SUT or judge failure: record it and stop.
+    if (paid?.guard.exhausted) {
+      acc.error(probe.id, 'harness', 'the budget run refused a request, so this probe was not scored');
+      process.stderr.write('BUDGET EXHAUSTED\n');
+      break;
+    }
     if (outcome.kind === 'error') {
       acc.error(probe.id, outcome.origin, outcome.message);
       if (outcome.origin === 'judge') judgeFailedCount++;
@@ -1140,6 +1213,13 @@ async function main(): Promise<void> {
 
   const summary = aggregate(results, { mode: hermetic ? 'hermetic' : 'live', judgeFailed: judgeFailedCount });
   const accSummary = acc.summary();
+  const budgetExhausted = paid?.guard.exhausted ?? false;
+  paid?.guard.uninstall();
+  const runExtras = {
+    profile_mode: profileMode,
+    ...(attestation ? { preregistration_attestation: attestation } : {}),
+    ...(paid ? { cost: receiptCost(paid.run.close()) } : {}),
+  };
   summary.provenance = {
     probe_filter: filter,
     probes_planned: filtered.length,
@@ -1156,7 +1236,8 @@ async function main(): Promise<void> {
   if (!existsSync(DUMPS_DIR)) mkdirSync(DUMPS_DIR, { recursive: true });
   writeFileSync(join(DUMPS_DIR, '_summary.json'), JSON.stringify(summary, null, 2));
 
-  if (accSummary.run_invalid) {
+  // Invalid runs (infra error rate over the cap, or a budget run that refused a request and stopped the run) write run_status 'error'.
+  if (accSummary.run_invalid || budgetExhausted) {
     writeReceipt(receiptPath(CATEGORY, REPORTS_ROOT), {
       ...baseReceipt(startedAt),
       run_status: 'error',
@@ -1165,11 +1246,14 @@ async function main(): Promise<void> {
       completion_rate: accSummary.completion_rate,
       errors: accSummary.errors,
       publishable: false,
-      resolved_config: resolvedConfig(hermetic, filter),
-      judge: { model: hermetic ? 'heuristic-string-judge' : JUDGE_MODEL, temperature: JUDGE_TEMPERATURE },
-      data: { summary: summary as unknown as Record<string, unknown> },
+      resolved_config: { ...resolvedConfig(hermetic, filter), profile_mode: profileMode, judge_transport: judgeTransport(JUDGE_MODEL), temperature_sent: { think: temperatureSent(THINK_MODEL, THINK_TEMPERATURE), judge: temperatureSent(JUDGE_MODEL, JUDGE_TEMPERATURE) }, tool_choice_sent: { judge: toolChoiceSent(JUDGE_MODEL) } },
+      judge: { model: hermetic ? 'heuristic-string-judge' : JUDGE_MODEL, temperature: hermetic ? JUDGE_TEMPERATURE : temperatureSent(JUDGE_MODEL, JUDGE_TEMPERATURE) },
+      ...runExtras,
+      data: { summary: summary as unknown as Record<string, unknown>, budget_exhausted: budgetExhausted },
     });
-    console.error(`[cat14] RUN INVALID: infra error rate ${(accSummary.infra_error_rate * 100).toFixed(0)}% over cap; see receipt errors[]`);
+    console.error(budgetExhausted
+      ? '[cat14] RUN INVALID: the budget run refused a request, so the run stopped early; see receipt errors[]'
+      : `[cat14] RUN INVALID: infra error rate ${(accSummary.infra_error_rate * 100).toFixed(0)}% over cap; see receipt errors[]`);
     process.exit(2);
   }
 
@@ -1185,8 +1269,9 @@ async function main(): Promise<void> {
     completion_rate: accSummary.completion_rate,
     errors: accSummary.errors,
     publishable: accSummary.publishable && !hermetic && !filter,
-    resolved_config: resolvedConfig(hermetic, filter),
-    judge: { model: hermetic ? 'heuristic-string-judge' : JUDGE_MODEL, temperature: JUDGE_TEMPERATURE },
+    resolved_config: { ...resolvedConfig(hermetic, filter), profile_mode: profileMode, judge_transport: judgeTransport(JUDGE_MODEL), temperature_sent: { think: temperatureSent(THINK_MODEL, THINK_TEMPERATURE), judge: temperatureSent(JUDGE_MODEL, JUDGE_TEMPERATURE) }, tool_choice_sent: { judge: toolChoiceSent(JUDGE_MODEL) } },
+    judge: { model: hermetic ? 'heuristic-string-judge' : JUDGE_MODEL, temperature: hermetic ? JUDGE_TEMPERATURE : temperatureSent(JUDGE_MODEL, JUDGE_TEMPERATURE) },
+    ...runExtras,
     data: { summary: summary as unknown as Record<string, unknown> },
   });
 

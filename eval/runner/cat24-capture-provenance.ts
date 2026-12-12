@@ -16,8 +16,11 @@
  *      plumbing (capture, sync auto-writes) funnels into.
  *   2. importFromFile (core/import-file.ts) — the disk-file path used by
  *      sync/import. It accepts NO channel-provenance opts BY DESIGN: file
- *      imports stamp pages.source_path and leave source_kind / source_uri /
- *      ingested_via / ingested_at NULL. That boundary is pinned here.
+ *      imports stamp pages.source_path and leave source_kind / ingested_via
+ *      NULL. Since gbrain v0.60.6.0 (#5675) a file import also records its
+ *      file:// origin (the canonical absolute path) in source_uri, which
+ *      server-stamps ingested_at; before that pin source_uri and ingested_at
+ *      stayed NULL (probe changed 2026-09-29 on the re-pin to 608a174).
  *   3. The put_page OP (core/ops/pages.ts) with ctx.remote === false —
  *      the exact call `gbrain capture` makes on a local install
  *      (src/commands/capture.ts drives operations['put_page'].handler with
@@ -36,9 +39,13 @@
  *
  * Plus two semantics probes on the engine's putPage upsert:
  *   5. dedup: re-importing identical content on the same slug hash-matches
- *      and creates no second row (asserts the BEFORE state has exactly one
- *      row — a failed first import can no longer pass vacuously, audit
- *      cats22-25-10).
+ *      and short-circuits: importFromContent returns status 'skipped' and
+ *      the page's row id, updated_at and chunk ids stay the same. (Asserts
+ *      the BEFORE state has exactly one row, audit cats22-25-10.) A single
+ *      row alone proved nothing: pages upsert on (source_id, slug), so a
+ *      re-import that bypasses the short-circuit also leaves one row (audit
+ *      B-24-01). `bypassDedupShortCircuit` re-imports with forceRechunk and
+ *      must fail this probe.
  *   6. CV12 preservation: a later write with NULL provenance (plain
  *      importFromContent) COALESCE-preserves the first-write provenance and
  *      ingested_at.
@@ -46,22 +53,48 @@
  * Hermetic: no API keys. Gateway env sanitized; ctx.deferEmbeds + noEmbed —
  * the embedding pipeline is out of scope.
  *
+ * Every read is a typed engine member (getPage, getChunks), never raw SQL, so
+ * the same probes run on every engine: getPage projects the provenance
+ * columns, the page id, updated_at and source_path, and getChunks the chunk
+ * ids. Probe 0 checks that getPage projects all four provenance fields.
+ *
+ * Engine (gbrain RUST_ENGINE.md gate E2): GBRAIN_EVAL_ENGINE=pglite|postgres|rust
+ * opens the brain through eval-engine.ts's openGateEngine, and every gbrain
+ * module comes from the build --gbrain names. Unset, it is the pinned gbrain's
+ * in-memory PGLite, as before.
+ *
  * Run:
- *   bun eval/runner/cat24-capture-provenance.ts
+ *   bun eval/runner/cat24-capture-provenance.ts [--gbrain <checkout>[@ref]] [--pg-url <admin url>]
  */
 
-import { writeFileSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { writeFileSync, mkdirSync, realpathSync } from 'fs';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
-import { PGLiteEngine } from 'gbrain/pglite-engine';
-import { importFromContent, importFromFile } from 'gbrain/import-file';
-import { configureGateway } from 'gbrain/ai/gateway';
-import { operationsByName, type OperationContext } from 'gbrain/operations';
+import type { BrainEngine } from 'gbrain/engine';
+import type * as ImportFile from 'gbrain/import-file';
+import type * as Gateway from 'gbrain/ai/gateway';
+import type * as Operations from 'gbrain/operations';
+import type { OperationContext } from 'gbrain/operations';
+import { importGbrain } from './gbrain-under-test.ts';
+import {
+  EvalEngineUnavailable, gateReceiptPath, gateRunnerContext, gateRunnerReceiptFields, openGateEngine, preflightGateEngine, refuseEvalEngine,
+  type GateRunnerContext,
+} from './eval-engine.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
-import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt } from './receipt.ts';
+import { writeReceipt, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt, type ProbeError, noModelSpend } from './receipt.ts';
 import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-version.ts';
 
 export const CAT24_CATEGORY = 'cat24-capture-provenance';
+
+export const CAT24_PROBE_IDS = [
+  'provenance-columns-present',
+  'content-import',
+  'file-import-no-channel-provenance',
+  'op-put-page-local-trusted',
+  'op-put-page-remote-spoof-override',
+  'dedup-hash-short-circuit',
+  'provenance-preserved-on-reimport',
+] as const;
 
 const PROVIDER_KEYS = [
   'OPENAI_API_KEY', 'VOYAGE_API_KEY', 'ZEROENTROPY_API_KEY',
@@ -86,14 +119,35 @@ export interface PathProbe {
   fail_reason: string | null;
 }
 
-async function readProvenance(engine: any, slug: string): Promise<ProvenanceRow | null> {
-  const rows = await engine.executeRaw(
-    `SELECT source_kind, source_uri, ingested_via, ingested_at, source_path
-     FROM pages WHERE slug = $1 AND source_id = 'default' AND deleted_at IS NULL`,
-    [slug],
-  ) as ProvenanceRow[];
-  if (rows.length !== 1) return null;
-  return rows[0];
+export interface ProvenanceProbeEvidence {
+  probe_id: string;
+  score: 0 | 1;
+  pass: boolean;
+  error: ProbeError | null;
+}
+
+export interface SchemaProbeEvidence extends ProvenanceProbeEvidence {
+  selected_columns: string[];
+  select_succeeded: boolean;
+}
+
+export interface PreservationProbeEvidence extends ProvenanceProbeEvidence {
+  before: ProvenanceRow | null;
+  after: ProvenanceRow | null;
+  at_before: string | null;
+  at_after: string | null;
+}
+
+async function readProvenance(engine: BrainEngine, slug: string): Promise<ProvenanceRow | null> {
+  const page = await engine.getPage(slug, { sourceId: 'default' });
+  if (!page) return null;
+  return {
+    source_kind: page.source_kind ?? null,
+    source_uri: page.source_uri ?? null,
+    ingested_via: page.ingested_via ?? null,
+    ingested_at: page.ingested_at ?? null,
+    source_path: page.source_path ?? null,
+  };
 }
 
 /** Compare a provenance row against expectations; null = must be NULL. */
@@ -110,10 +164,10 @@ export function checkProvenance(
   return null;
 }
 
-function makeCtx(engine: any, remote: boolean): OperationContext {
+function makeCtx(engine: BrainEngine, kind: GateRunnerContext['kind'], remote: boolean): OperationContext {
   return {
     engine,
-    config: { engine: 'pglite' } as OperationContext['config'],
+    config: { engine: kind } as OperationContext['config'],
     logger: {
       info: () => {},
       warn: () => {},
@@ -137,6 +191,10 @@ export interface Cat24Options {
    * must then FAIL — proving the gate assertion is not vacuous.
    */
   simulateBrokenTrustGate?: boolean;
+  /** Test hook: re-import with forceRechunk, bypassing the hash short-circuit. The dedup probe must then FAIL. */
+  bypassDedupShortCircuit?: boolean;
+  /** The gbrain build and engine (eval-engine.ts gateRunnerContext); defaults to the one process.argv and the environment name. */
+  ctx?: GateRunnerContext;
 }
 
 export interface Cat24RunResult {
@@ -149,7 +207,11 @@ export interface Cat24RunResult {
 export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResult> {
   const startedAt = new Date().toISOString();
   const reportsDir = options.reportsDir ?? join(process.cwd(), 'eval/reports');
-  const receiptFile = receiptPath(CAT24_CATEGORY, reportsDir);
+  const ctx = options.ctx ?? gateRunnerContext(process.argv);
+  const receiptFile = gateReceiptPath(ctx, CAT24_CATEGORY, reportsDir);
+  const { importFromContent, importFromFile } = await importGbrain<typeof ImportFile>(ctx.gut, 'src/core/import-file.ts');
+  const { configureGateway } = await importGbrain<typeof Gateway>(ctx.gut, 'src/core/ai/gateway.ts');
+  const { operationsByName } = await importGbrain<typeof Operations>(ctx.gut, 'src/core/operations.ts');
   const log = options.quiet ? (_: string) => {} : (s: string) => process.stderr.write(s);
 
   // Isolate GBRAIN_HOME (config reads: active pack, sync.repo_path — with a
@@ -167,40 +229,48 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
     env: sanitizedEnv,
   });
 
-  const engine: any = new PGLiteEngine();
-  await engine.connect({});
-  await engine.initSchema();
+  const scratch = await openGateEngine(ctx, 'cat24');
+  const engine = scratch.engine;
 
-  const PROBE_IDS = [
-    'provenance-columns-present',
-    'content-import',
-    'file-import-no-channel-provenance',
-    'op-put-page-local-trusted',
-    'op-put-page-remote-spoof-override',
-    'dedup-hash-short-circuit',
-    'provenance-preserved-on-reimport',
-  ];
+  const PROBE_IDS = CAT24_PROBE_IDS;
   const acc = new ProbeAccounting(PROBE_IDS.length);
+  const outcomes = new Map<string, ProvenanceProbeEvidence>();
+  const scoreProbe = (probeId: string): void => {
+    acc.score(probeId, 1);
+    outcomes.set(probeId, { probe_id: probeId, score: 1, pass: true, error: null });
+  };
+  const failProbe = (probeId: string, message: string): void => {
+    acc.error(probeId, 'sut', message);
+    outcomes.set(probeId, { probe_id: probeId, score: 0, pass: false, error: acc.summary().errors.at(-1)! });
+  };
   const probes: PathProbe[] = [];
-  const dedup = { before_rows: -1, after_rows: -1, distinct_page_ids: -1, reimport_status: '' };
+  const dedup = { before_rows: -1, after_rows: -1, distinct_page_ids: -1, reimport_status: '', updated_at_unchanged: false, chunk_ids_unchanged: false };
+  const schema = { selected_columns: ['source_kind', 'source_uri', 'ingested_via', 'ingested_at'], select_succeeded: false };
+  const preservation: Omit<PreservationProbeEvidence, keyof ProvenanceProbeEvidence> = {
+    before: null, after: null, at_before: null, at_after: null,
+  };
 
   const origLog = console.log;
   const origErr = console.error;
   console.log = () => {};
   console.error = () => {};
   try {
-    // ── Probe 0: schema precondition — provenance columns exist ──
+    // ── Probe 0: schema precondition — getPage projects the provenance fields ──
     let columnsPresent = true;
     try {
-      await engine.executeRaw(`SELECT source_kind, source_uri, ingested_via, ingested_at FROM pages LIMIT 0`, []);
-      acc.score('provenance-columns-present', 1);
+      await engine.putPage('inbox/2026-05-23-schema-probe', { type: 'note', title: 'Schema probe', compiled_truth: 'Provenance projection probe.', timeline: '' });
+      const page = await engine.getPage('inbox/2026-05-23-schema-probe', { sourceId: 'default' }) as Record<string, unknown> | null;
+      const missing = schema.selected_columns.filter(c => page?.[c] === undefined);
+      if (!page || missing.length > 0) throw new Error(`getPage does not project ${page ? missing.join(', ') : 'the probe page'}`);
+      schema.select_succeeded = true;
+      scoreProbe('provenance-columns-present');
     } catch (e: any) {
       columnsPresent = false;
-      acc.error('provenance-columns-present', 'sut', `provenance columns missing from pages: ${e?.message ?? e}`);
+      failProbe('provenance-columns-present', `provenance columns missing from pages: ${e?.message ?? e}`);
     }
     if (!columnsPresent) {
       // Nothing downstream can be measured; every path probe fails as SUT.
-      for (const id of PROBE_IDS.slice(1)) acc.error(id, 'sut', 'provenance columns missing — path unmeasurable');
+      for (const id of PROBE_IDS.slice(1)) failProbe(id, 'provenance columns missing — path unmeasurable');
     } else {
       const runPathProbe = async (
         probeId: string,
@@ -219,8 +289,8 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
           failReason = `ingestion path threw: ${String(e?.message ?? e).slice(0, 300)}`;
         }
         probes.push({ probe_id: probeId, path, slug, expected, actual, pass: failReason === null, fail_reason: failReason });
-        if (failReason === null) acc.score(probeId, 1);
-        else acc.error(probeId, 'sut', `${probeId} (${slug}): ${failReason}`);
+        if (failReason === null) scoreProbe(probeId);
+        else failProbe(probeId, `${probeId} (${slug}): ${failReason}`);
       };
 
       // ── Probe 1: importFromContent with provenance write-through ──
@@ -240,10 +310,11 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
       );
 
       // ── Probe 2: importFromFile — no channel provenance BY DESIGN ──
-      // The file path stamps source_path; source_kind/source_uri/ingested_via
-      // stay NULL and ingested_at is only server-stamped when a provenance
-      // field is written. This pins the boundary honestly instead of
-      // relabeling importFromContent as an 'inbox folder' surface.
+      // The file path stamps source_path and its file:// origin in
+      // source_uri (gbrain #5675); source_kind/ingested_via stay NULL and
+      // ingested_at is server-stamped because a provenance field is written.
+      // This pins the boundary honestly instead of relabeling
+      // importFromContent as an 'inbox folder' surface.
       const fileDir = join(tmpdir(), `cat24-files-${process.pid}-${Date.now()}`);
       mkdirSync(join(fileDir, 'inbox'), { recursive: true });
       const relPath = 'inbox/2026-05-23-file-import.md';
@@ -251,7 +322,7 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
       writeFileSync(absPath, '# File import probe\n\nImported from disk via importFromFile.\n', 'utf8');
       await runPathProbe(
         'file-import-no-channel-provenance', 'importFromFile (disk file — sync/import path)', 'inbox/2026-05-23-file-import',
-        { source_kind: null, source_uri: null, ingested_via: null, ingested_at_null: true },
+        { source_kind: null, source_uri: `file://${realpathSync(absPath)}`, ingested_via: null, ingested_at_null: false },
         async () => {
           const res = await importFromFile(engine, absPath, relPath, { noEmbed: true });
           if (res.status === 'error' || res.status === 'skipped') {
@@ -265,7 +336,7 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
       if (fileProbe && fileProbe.pass && fileRow?.source_path !== relPath) {
         fileProbe.pass = false;
         fileProbe.fail_reason = `source_path: expected ${JSON.stringify(relPath)}, got ${JSON.stringify(fileRow?.source_path ?? null)}`;
-        acc.error('file-import-no-channel-provenance', 'sut', fileProbe.fail_reason);
+        failProbe('file-import-no-channel-provenance', fileProbe.fail_reason);
       }
 
       const putPage = operationsByName['put_page'];
@@ -277,7 +348,7 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
         'op-put-page-local-trusted', 'put_page op, ctx.remote=false (gbrain capture local install)', localSlug,
         { source_kind: 'capture-cli', source_uri: 'stdin', ingested_via: 'capture-cli', ingested_at_null: false },
         async () => {
-          await putPage.handler(makeCtx(engine, false), {
+          await putPage.handler(makeCtx(engine, ctx.kind, false), {
             slug: localSlug,
             content: '# Local op probe\n\nWritten through the put_page operation by a trusted local caller.\n',
             source_kind: 'capture-cli',
@@ -293,7 +364,7 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
         'op-put-page-remote-spoof-override', 'put_page op, ctx.remote=true (MCP posture, CV6 trust gate)', remoteSlug,
         { source_kind: 'mcp:put_page', source_uri: null, ingested_via: 'mcp:put_page', ingested_at_null: false },
         async () => {
-          await putPage.handler(makeCtx(engine, options.simulateBrokenTrustGate ? false : true), {
+          await putPage.handler(makeCtx(engine, ctx.kind, options.simulateBrokenTrustGate ? false : true), {
             slug: remoteSlug,
             content: '# Remote op probe\n\nWritten through the put_page operation by an untrusted remote caller.\n',
             // Deliberately spoofed — the trust gate must ignore all three.
@@ -306,67 +377,78 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
 
       // ── Probe 5: dedup — identical re-import creates no second row ──
       try {
-        const before = await engine.executeRaw(
-          `SELECT id FROM pages WHERE slug = $1 AND source_id = 'default' AND deleted_at IS NULL`,
-          [contentSlug],
-        ) as Array<{ id: number }>;
-        dedup.before_rows = before.length;
-        if (before.length !== 1) {
+        const pageState = async () => {
+          const page = await engine.getPage(contentSlug, { sourceId: 'default' });
+          const rows: Array<{ id: number; updated_at: unknown }> = page ? [{ id: page.id, updated_at: page.updated_at }] : [];
+          const chunks = rows.length === 1 ? await engine.getChunks(contentSlug, { sourceId: 'default' }) : [];
+          return { rows, updated: rows.map(r => String(r.updated_at instanceof Date ? r.updated_at.toISOString() : r.updated_at)), chunkIds: chunks.map(c => Number(c.id)).sort((a, b) => a - b) };
+        };
+        const before = await pageState();
+        dedup.before_rows = before.rows.length;
+        if (before.rows.length !== 1 || before.chunkIds.length === 0) {
           // First import failed or duplicated — the dedup check would be
           // vacuous (audit cats22-25-10). Fail loudly instead.
-          acc.error('dedup-hash-short-circuit', 'sut', `expected exactly 1 pre-existing row for ${contentSlug}, found ${before.length}`);
+          failProbe('dedup-hash-short-circuit', `expected exactly 1 pre-existing row with chunks for ${contentSlug}, found ${before.rows.length} row(s), ${before.chunkIds.length} chunk(s)`);
         } else {
           const res = await importFromContent(engine, contentSlug, contentBody, {
             noEmbed: true,
             source_kind: 'capture-cli',
             source_uri: 'file:///tmp/probe.md',
             ingested_via: 'capture-cli',
+            ...(options.bypassDedupShortCircuit ? { forceRechunk: true } : {}),
           });
           dedup.reimport_status = res.status;
-          const after = await engine.executeRaw(
-            `SELECT id FROM pages WHERE slug = $1 AND source_id = 'default' AND deleted_at IS NULL`,
-            [contentSlug],
-          ) as Array<{ id: number }>;
-          dedup.after_rows = after.length;
-          dedup.distinct_page_ids = new Set([...before, ...after].map(r => Number(r.id))).size;
-          if (dedup.distinct_page_ids === 1 && after.length === 1) {
-            acc.score('dedup-hash-short-circuit', 1);
-          } else {
-            acc.error('dedup-hash-short-circuit', 'sut', `re-import produced ${dedup.distinct_page_ids} distinct page id(s), ${after.length} row(s)`);
-          }
+          const after = await pageState();
+          dedup.after_rows = after.rows.length;
+          dedup.distinct_page_ids = new Set([...before.rows, ...after.rows].map(r => Number(r.id))).size;
+          dedup.updated_at_unchanged = JSON.stringify(before.updated) === JSON.stringify(after.updated);
+          dedup.chunk_ids_unchanged = JSON.stringify(before.chunkIds) === JSON.stringify(after.chunkIds);
+          const problems = [
+            res.status !== 'skipped' && `re-import status ${res.status}, expected skipped`,
+            (dedup.distinct_page_ids !== 1 || after.rows.length !== 1) && `${dedup.distinct_page_ids} distinct page id(s), ${after.rows.length} row(s)`,
+            !dedup.updated_at_unchanged && 'updated_at changed',
+            !dedup.chunk_ids_unchanged && 'chunk ids changed',
+          ].filter(Boolean);
+          if (problems.length === 0) scoreProbe('dedup-hash-short-circuit');
+          else failProbe('dedup-hash-short-circuit', `identical re-import was not short-circuited: ${problems.join('; ')}`);
         }
       } catch (e: any) {
-        acc.error('dedup-hash-short-circuit', 'sut', `dedup probe threw: ${e?.message ?? e}`);
+        failProbe('dedup-hash-short-circuit', `dedup probe threw: ${e?.message ?? e}`);
       }
 
       // ── Probe 6: CV12 — NULL-provenance rewrite preserves first-write stamps ──
       try {
         const beforeRow = await readProvenance(engine, contentSlug);
+        preservation.before = beforeRow;
+        preservation.at_before = beforeRow?.ingested_at instanceof Date ? beforeRow.ingested_at.toISOString() : beforeRow ? String(beforeRow.ingested_at) : null;
         if (!beforeRow || beforeRow.source_kind !== 'capture-cli') {
-          acc.error('provenance-preserved-on-reimport', 'sut', 'precondition failed: content-import row missing its provenance');
+          failProbe('provenance-preserved-on-reimport', 'precondition failed: content-import row missing its provenance');
         } else {
           // Different body, NO provenance opts: COALESCE must preserve.
           await importFromContent(engine, contentSlug, contentBody + '\nEdited later by a plain writer.\n', { noEmbed: true });
           const afterRow = await readProvenance(engine, contentSlug);
+          preservation.after = afterRow;
           const drift = checkProvenance(afterRow, {
             source_kind: 'capture-cli', source_uri: 'file:///tmp/probe.md', ingested_via: 'capture-cli', ingested_at_null: false,
           });
           const atBefore = beforeRow.ingested_at instanceof Date ? beforeRow.ingested_at.toISOString() : String(beforeRow.ingested_at);
           const atAfter = afterRow?.ingested_at instanceof Date ? afterRow.ingested_at.toISOString() : String(afterRow?.ingested_at);
+          preservation.at_before = atBefore;
+          preservation.at_after = atAfter;
           if (drift === null && atBefore === atAfter) {
-            acc.score('provenance-preserved-on-reimport', 1);
+            scoreProbe('provenance-preserved-on-reimport');
           } else {
-            acc.error('provenance-preserved-on-reimport', 'sut', drift ?? `ingested_at drifted: ${atBefore} → ${atAfter}`);
+            failProbe('provenance-preserved-on-reimport', drift ?? `ingested_at drifted: ${atBefore} → ${atAfter}`);
           }
         }
       } catch (e: any) {
-        acc.error('provenance-preserved-on-reimport', 'sut', `preservation probe threw: ${e?.message ?? e}`);
+        failProbe('provenance-preserved-on-reimport', `preservation probe threw: ${e?.message ?? e}`);
       }
     }
   } finally {
     console.log = origLog;
     console.error = origErr;
-    await engine.disconnect();
+    await scratch.close();
   }
 
   const summary = acc.summary();
@@ -376,6 +458,7 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
   const runInvalid = summary.run_invalid;
 
   const receipt: Receipt = {
+    ...noModelSpend('hermetic: no model and no paid request'),
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: CAT24_CATEGORY,
@@ -385,30 +468,35 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
     n_scored: summary.n_scored,
     completion_rate: summary.completion_rate,
     errors: summary.errors,
-    publishable: summary.publishable && verdict === 'pass' && !options.simulateBrokenTrustGate,
-    gbrain_version: gbrainVersionResolved(),
+    publishable: summary.publishable && verdict === 'pass' && !options.simulateBrokenTrustGate && !options.bypassDedupShortCircuit,
+    gbrain_version: ctx.gut.overlay ? ctx.gut.version : gbrainVersionResolved(),
     gbrain_pin: gbrainPin(),
     resolved_config: {
+      ...(ctx.requested ? { engine: ctx.requested } : {}),
       embed_transport: 'none (provider keys stripped; noEmbed + ctx.deferEmbeds)',
       distinct_ingestion_paths: [
         'importFromContent (content import, provenance opts)',
-        'importFromFile (disk file — no channel provenance by design)',
+        'importFromFile (disk file — no channel provenance by design; file:// origin in source_uri)',
         'put_page op ctx.remote=false (capture-cli local shape)',
         'put_page op ctx.remote=true (MCP posture, spoof override)',
       ],
       out_of_scope: 'ingestion daemon sources (webhook/inbox/fs-watcher — not exported), thin-client transport',
       simulate_broken_trust_gate: options.simulateBrokenTrustGate === true,
     },
+    ...gateRunnerReceiptFields(ctx),
     started_at: startedAt,
     finished_at: new Date().toISOString(),
     data: {
       per_path: probes,
       dedup_test: dedup,
+      per_probe: [...outcomes.values()],
+      schema_test: { ...outcomes.get('provenance-columns-present')!, ...schema } satisfies SchemaProbeEvidence,
+      preservation_test: { ...outcomes.get('provenance-preserved-on-reimport')!, ...preservation } satisfies PreservationProbeEvidence,
     },
   };
   writeReceipt(receiptFile, receipt);
 
-  const outDir = join(reportsDir, CAT24_CATEGORY);
+  const outDir = dirname(receiptFile);
   mkdirSync(outDir, { recursive: true });
   const outFile = join(outDir, `${new Date().toISOString().slice(0, 10)}-cat24.json`);
   writeFileSync(outFile, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
@@ -427,12 +515,17 @@ export async function runCat24(options: Cat24Options = {}): Promise<Cat24RunResu
 }
 
 if (import.meta.main) {
+  const ctx = gateRunnerContext(process.argv);
+  try { await preflightGateEngine(ctx); } catch (e) {
+    if (e instanceof EvalEngineUnavailable) refuseEvalEngine(e, 'Cat 24 capture provenance');
+    throw e;
+  }
   try {
-    const result = await runCat24();
+    const result = await runCat24({ ctx });
     process.exit(result.exitCode);
   } catch (e: any) {
     try {
-      writeReceipt(receiptPath(CAT24_CATEGORY), {
+      writeReceipt(gateReceiptPath(ctx, CAT24_CATEGORY), {
         schema_version: RECEIPT_SCHEMA_VERSION,
         benchmark_version: BENCHMARK_VERSION,
         category: CAT24_CATEGORY,
@@ -442,13 +535,14 @@ if (import.meta.main) {
         completion_rate: 0,
         errors: [{ probe_id: 'preflight', origin: 'harness', message: String(e?.message ?? e).slice(0, 500) }],
         publishable: false,
-        gbrain_version: gbrainVersionResolved(),
+        gbrain_version: ctx.gut.overlay ? ctx.gut.version : gbrainVersionResolved(),
         gbrain_pin: gbrainPin(),
+        ...gateRunnerReceiptFields(ctx),
         started_at: new Date().toISOString(),
         finished_at: new Date().toISOString(),
       });
     } catch { /* receipt write failed too — exit code carries the failure */ }
-    process.stderr.write(`[cat24] FATAL: ${e?.stack ?? e}\n`);
+    process.stderr.write(`[cat24] FATAL: ${e?.message ?? e}\n${e?.stack ?? ''}\n`);
     process.exit(1);
   }
 }

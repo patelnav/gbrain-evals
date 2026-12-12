@@ -9,8 +9,10 @@
  * held-out set. Improvement = optimized_heldout - baseline_heldout.
  *
  * ── Feature boundary ─────────────────────────────────────────────────
- * UNDER TEST: gbrain's SkillOpt pipeline end to end — `runSkillOpt`
- * (reflect → patch → D12 validation gate, orchestrator.ts) plus
+ * UNDER TEST: gbrain's SkillOpt pipeline end to end — `runSkillOpt`'s
+ * iterative loop (reflect → patch → D12 validation gate, orchestrator.ts),
+ * asked for with `optimizerMode: 'reflect'` because gbrain's default since
+ * v0.60.542.0 is one gated rewrite — plus
  * `scoreSkillOnTasks` as the harness's INDEPENDENT held-out measurement
  * (does NOT trust the optimizer's own receipt).
  * LEGITIMATELY SEEDED/STUBBED: the committed skillopt-v1 seed corpus
@@ -43,7 +45,8 @@
  *   SKILLOPT_BPRE=1 bun eval/runner/cat30-skillopt-improvement.ts --stub-llm  # hermetic, no keys
  */
 
-import { writeFileSync, mkdirSync, readFileSync, cpSync, rmSync } from 'fs';
+import { writeFileSync, mkdirSync, readFileSync, cpSync, rmSync, existsSync, readdirSync } from 'fs';
+import { importFromContent } from 'gbrain/import-file';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from 'gbrain/pglite-engine';
@@ -53,12 +56,12 @@ import {
   type ChatOpts,
   type ChatResult,
 } from 'gbrain/ai/gateway';
-// Deep src imports: gbrain's export map has no skillopt subpath yet (audit
-// skillopt-cats-11). Works on the pinned flat bun/npm install this repo uses;
-// requesting a proper `./core/skillopt` export upstream.
-import { runSkillOpt } from '../../node_modules/gbrain/src/core/skillopt/orchestrator.ts';
-import { scoreSkillOnTasks } from '../../node_modules/gbrain/src/core/skillopt/validate-gate.ts';
-import { loadHeldOut } from '../../node_modules/gbrain/src/core/skillopt/held-out.ts';
+// SkillOpt entry points via gbrain's public `./core/skillopt` export (audit
+// skillopt-cats-11; the export exists at the pin and on gbrain master).
+import {
+  runSkillOpt, scoreSkillOnTasks,
+  loadHeldOut,
+} from 'gbrain/core/skillopt';
 import { ProbeAccounting } from './probe-accounting.ts';
 import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt } from './receipt.ts';
 import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-version.ts';
@@ -71,10 +74,29 @@ export const IMPROVE_MARGIN = 0.05;
 export const BPRE_BASELINE_CEILING = 0.95;
 
 /**
+ * Default models for Cats 30-33. The target runs the skill and is deliberately
+ * the weak model, so an optimized skill has room to improve; the optimizer
+ * proposes rewrites; strong is the other end of the Cat 33 transfer pairs, so
+ * it must be stronger than the target. judge is every LLM judge (Cat 32's
+ * held-out quality judge) and the judge model each category hands gbrain.
+ * Every target is a Claude model, so the judge comes from another family: no
+ * model judges its own family's counted rows (Captain rule GST-767, applied
+ * here 2026-11-01; Cat 32's judge was strong, and Cats 30, 31 and 33 named the
+ * target, before then).
+ */
+export const SKILLOPT_MODELS = {
+  target: 'anthropic:claude-haiku-5-5',
+  optimizer: 'anthropic:claude-opus-5-5',
+  bpreOptimizer: 'anthropic:claude-haiku-5-5',
+  strong: 'anthropic:claude-sonnet-5-5',
+  judge: 'openai:gpt-6.1-sol',
+} as const;
+
+/**
  * WS5 pin — applied via engine.setConfig BEFORE any rollout and echoed in
  * resolved_config. SkillOpt rollouts can call brain search tools, and
- * gbrain's default 'balanced' bundle silently enables the zerank-2 reranker
- * when ZEROENTROPY_API_KEY is set — never rely on defaults.
+ * gbrain's default 'balanced' bundle can enable reranking with an ambient
+ * provider key — never rely on defaults.
  */
 export const PINNED_CONFIG: Record<string, string> = {
   'search.mode': 'balanced',
@@ -100,6 +122,7 @@ export interface SkilloptStubBehavior {
   failRollouts?: boolean;
   /** Return unparseable judge output → llm-judge scores 0 with judge_error. */
   breakJudge?: boolean;
+  constantZeroJudge?: boolean;
 }
 
 /** The structure mandate the scripted optimizer adds (satisfies the skillopt-v1 rule judges). */
@@ -172,6 +195,7 @@ export function makeSkilloptStubTransport(behavior: SkilloptStubBehavior = {}): 
     // 1) LLM judge (score.ts LLM_JUDGE_SYSTEM).
     if (system.includes('strict, fair judge')) {
       if (behavior.breakJudge) return mk('the judge model refused to answer with JSON today');
+      if (behavior.constantZeroJudge) return mk(JSON.stringify({ score: 0, rationale: 'stub judge: valid constant-zero signal' }));
       const outMatch = userText.match(/AGENT OUTPUT:\n([\s\S]*?)\n\nScore the output/);
       const out = outMatch ? outMatch[1]! : userText;
       let score = 0.35;
@@ -218,6 +242,14 @@ export interface SeedResult {
   error?: string;
   /** WS0 origin when error is set: 'sut' stays in the gate denominator (scored 0), 'dependency' is excluded. */
   error_origin?: 'sut' | 'dependency';
+}
+
+/** One runSkillOpt call as the category receipt keeps it: the skill it returned and gbrain's own run receipt. */
+export interface SkilloptRunRecord {
+  label: string;
+  outcome: string;
+  final_text: string | null;
+  receipt: unknown;
 }
 
 export interface Cat30Options {
@@ -287,7 +319,9 @@ export function computeCat30Gate(results: SeedResult[], bpre: boolean): boolean 
       && r.baseline_heldout < BPRE_BASELINE_CEILING);
   }
   const scored = results.filter((r) => r.error_origin !== 'dependency');
-  if (scored.length === 0) return false;
+  // At most one seed may drop out on a dependency error; otherwise one
+  // improved seed out of one scored could pass (audit B-30-04).
+  if (scored.length === 0 || scored.length < results.length - 1) return false;
   const improved = scored.filter((r) => r.improved).length;
   return improved >= Math.ceil(scored.length * 0.75);
 }
@@ -308,20 +342,42 @@ interface SeedRunDeps {
   maxCostUsd: number;
   runSkillOptFn: typeof runSkillOpt;
   scoreFn: typeof scoreSkillOnTasks;
+  runs: SkilloptRunRecord[];
   log: (s: string) => void;
 }
 
 // split [1,1,1]: train5/sel5/test5 — sel>=5 (D_sel floor); test must be >0
 // (splitBench rejects a zero segment). cat30 does NOT pass heldOutPath to
-// runSkillOpt — the per-step held-out gate is cat32's job and is the real cost
-// driver; here it would just add cost. The harness measures held-out before/
-// after itself. Seeds are user-owned (temp dir), so the bundled ENFORCE never
-// fires.
+// runSkillOpt — the held-out check is cat32's job; here it would just add
+// cost. The harness measures held-out before/after itself. Seeds are
+// user-owned (temp dir), so the bundled ENFORCE never fires.
 const SPLIT: [number, number, number] = [1, 1, 1];
+
+/**
+ * Import a seed's generated brain pages (`<seed>/brain/<dir>/<name>.md`) into
+ * the rollout engine. seed-no-brain-first's held-out judge scores retrieval of
+ * these pages; before 0.10.1 the rollout brain was empty and the held-out
+ * rewarded fabricated citations (audit B-30-01). Keyword search suffices, so
+ * pages import without embeddings.
+ */
+export async function importSeedBrain(engine: any, seedDir: string): Promise<number> {
+  const brain = join(seedDir, 'brain');
+  if (!existsSync(brain)) return 0;
+  let n = 0;
+  for (const dir of readdirSync(brain).sort()) {
+    for (const file of readdirSync(join(brain, dir)).sort().filter(f => f.endsWith('.md'))) {
+      await importFromContent(engine, `${dir}/${file.slice(0, -3)}`, readFileSync(join(brain, dir, file), 'utf8'), { noEmbed: true });
+      n++;
+    }
+  }
+  return n;
+}
 
 async function runSeed(deps: SeedRunDeps, seed: string): Promise<SeedResult> {
   const { engine, acc, log } = deps;
   const seedDir = join(deps.dataDir, seed);
+  const brainPages = await importSeedBrain(engine, seedDir);
+  if (brainPages) log(`[cat30] ${seed}: imported ${brainPages} brain pages for rollouts\n`);
   const seedBody = readFileSync(join(seedDir, 'SKILL.md'), 'utf8');
   const benchmarkPath = join(seedDir, 'benchmark.jsonl');
   const heldOutTasks = loadHeldOut(join(seedDir, 'held-out.jsonl'));
@@ -372,7 +428,9 @@ async function runSeed(deps: SeedRunDeps, seed: string): Promise<SeedResult> {
       maxCostUsd: deps.maxCostUsd,
       maxRuntimeMin: 20,
       force: true,
-    } as any);
+      optimizerMode: 'reflect',
+    });
+    deps.runs.push({ label: seed, outcome: result.outcome, final_text: result.finalText ?? null, receipt: result.receipt ?? null });
     outcome = result.outcome;
     optimizedBody = result.finalText ?? seedBody;
     receipt = result.receipt ?? {};
@@ -420,9 +478,9 @@ export async function runCat30(options: Cat30Options = {}): Promise<Cat30RunResu
   const startedAt = new Date().toISOString();
   const bpre = options.bpre ?? false;
   const stub = options.stubLlm ?? false;
-  const targetModel = options.targetModel ?? 'anthropic:claude-haiku-4-5';
-  const optimizerModel = options.optimizerModel ?? (bpre ? 'anthropic:claude-haiku-4-5' : 'anthropic:claude-sonnet-4-6');
-  const judgeModel = options.judgeModel ?? 'anthropic:claude-haiku-4-5'; // unused for rule judges
+  const targetModel = options.targetModel ?? SKILLOPT_MODELS.target;
+  const optimizerModel = options.optimizerModel ?? (bpre ? SKILLOPT_MODELS.bpreOptimizer : SKILLOPT_MODELS.optimizer);
+  const judgeModel = options.judgeModel ?? SKILLOPT_MODELS.judge; // skillopt-v1 has rule and qrels judges only
   const epochs = options.epochs ?? (bpre ? 1 : 2);
   const batchSize = options.batchSize ?? 5;
   const runsPerTask = options.runsPerTask ?? (bpre || stub ? 1 : 3);
@@ -461,6 +519,7 @@ export async function runCat30(options: Cat30Options = {}): Promise<Cat30RunResu
 
   const isolatedHome = join(tmpdir(), `cat30-gbrain-home-${process.pid}-${Date.now()}`);
   mkdirSync(isolatedHome, { recursive: true });
+  const priorHome = process.env.GBRAIN_HOME;
   process.env.GBRAIN_HOME = isolatedHome;
 
   if (stub) {
@@ -479,6 +538,7 @@ export async function runCat30(options: Cat30Options = {}): Promise<Cat30RunResu
 
   const acc = new ProbeAccounting(seeds.length);
   const results: SeedResult[] = [];
+  const skilloptRuns: SkilloptRunRecord[] = [];
   let engine: any = null;
   try {
     engine = options.engineFactory ? await options.engineFactory() : new PGLiteEngine();
@@ -493,6 +553,7 @@ export async function runCat30(options: Cat30Options = {}): Promise<Cat30RunResu
       epochs, batchSize, runsPerTask, maxCostUsd,
       runSkillOptFn: options.runSkillOptFn ?? runSkillOpt,
       scoreFn: options.scoreFn ?? scoreSkillOnTasks,
+      runs: skilloptRuns,
       log,
     };
     for (const seed of seeds) results.push(await runSeed(deps, seed));
@@ -500,6 +561,8 @@ export async function runCat30(options: Cat30Options = {}): Promise<Cat30RunResu
     if (stub) __setChatTransportForTests(null);
     if (engine) await engine.disconnect().catch(() => {});
     rmSync(isolatedHome, { recursive: true, force: true });
+    if (priorHome === undefined) delete process.env.GBRAIN_HOME;
+    else process.env.GBRAIN_HOME = priorHome;
   }
 
   const summary = acc.summary();
@@ -527,6 +590,7 @@ export async function runCat30(options: Cat30Options = {}): Promise<Cat30RunResu
       mode: bpre ? 'b-pre-validity' : 'full',
       target_model: targetModel,
       optimizer_model: optimizerModel,
+      optimizer_mode: 'reflect',
       judge_model: judgeModel,
       epochs, batch_size: batchSize, runs_per_task: runsPerTask,
       max_cost_usd: maxCostUsd,
@@ -543,6 +607,7 @@ export async function runCat30(options: Cat30Options = {}): Promise<Cat30RunResu
       total_cost_usd: totalCost,
       gate_pass: gatePass,
       infra_error_rate: summary.infra_error_rate,
+      skillopt_runs: skilloptRuns,
     },
   };
   writeReceipt(receiptFile, receipt);
@@ -587,7 +652,7 @@ if (import.meta.main) {
         finished_at: new Date().toISOString(),
       });
     } catch { /* receipt write failed too — exit code carries the failure */ }
-    process.stderr.write(`[cat30] FATAL: ${e?.stack ?? e}\n`);
+    process.stderr.write(`[cat30] FATAL: ${e?.message ?? e}\n${e?.stack ?? ''}\n`);
     process.exit(1);
   }
 }

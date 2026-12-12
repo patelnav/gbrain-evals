@@ -29,5 +29,21 @@ eval/reports/
 .DS_Store
 *.log
 !docs/benchmarks/2026-09-09-retrieval-refresh/**/run.log
+!docs/benchmarks/2026-10-02-model-ladder/**/*.log
 __pycache__/
 .budget.lock
+
+# Paid-run budget ledger (eval/runner/budget-ledger.ts)
+.budget/
+
+# Copied gbrain overlays for --gbrain / GBRAIN_UNDER_TEST (eval/runner/gbrain-under-test.ts)
+.gbrain-overlays/
+
+# Cat 40 large world (41 MB): regenerate with `bun eval/generators/model-ladder-gen.ts --scale large`; manifest.json is committed
+eval/data/model-ladder-v1-large/world.json
+# Cat 40 dev wide world (7 MB): regenerate with `bun eval/generators/model-ladder-gen.ts --scale wide`; manifest.json is committed
+eval/data/model-ladder-wide-dev/world.json
+
+# Pinned agent-memory benchmark harness checkout and CPU venv (eval/runner/harness-env.ts)
+.harness/
+.flagcheck/

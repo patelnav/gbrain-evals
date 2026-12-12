@@ -16,17 +16,83 @@
  *
  * Writes are atomic (temp file + rename) so a crash mid-write can never leave
  * a half-receipt that parses as a result. Readers validate before trusting.
+ *
+ * Schema v2 (2026-09-29, plan item 4) adds, on every written receipt:
+ *   execution         the executed evals source tree (content hash of every
+ *                     tracked and untracked non-ignored file as it sat on
+ *                     disk, so dirty edits count) and the gbrain package
+ *                     actually loaded (declared pin, version, content hash);
+ *   accounting        planned / attempted / scored / errors / misses, with
+ *                     errors kept apart from misses;
+ *   cost              USD and tokens, or null when not measured;
+ *   latency_ms        p50 / p95, or null when not measured;
+ *   delivered_tokens  tokens actually sent to any model, or null when not
+ *                     measured (0 only when the runner knows no model ran).
+ * writeReceipt upgrades whatever a runner builds to v2. v1 files stay
+ * readable: validateReceipt and loadReceipt accept both versions.
+ *
+ * Since 0.10.1 writeReceipt rewrites paths under this checkout to
+ * repo-relative ones in every string (docs audit B11), so they still resolve
+ * from the repository root but no longer name the machine. Home and temp
+ * paths are left alone because local tooling reads them back; before
+ * committing a receipt written outside the checkout, run
+ * `bun eval/runner/receipt.ts scrub <receipt.json>`, which also rewrites the
+ * home directory to `~` and the temp directory to `<tmp>`.
+ * test/eval/receipt-machine-paths.test.ts fails on a committed receipt that
+ * still carries a machine-local path.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
+import { dirname, join, resolve } from 'path';
+import { regressionPackageHash } from './situation-recall-provenance.ts';
 
 export const BENCHMARK_VERSION = '0.5.0';
-export const RECEIPT_SCHEMA_VERSION = 1;
+export const RECEIPT_SCHEMA_VERSION = 2;
+export const LEGACY_RECEIPT_SCHEMA_VERSION = 1;
 
 export type RunStatus = 'completed' | 'error' | 'skipped' | 'not_run';
 export type ReceiptVerdict = 'pass' | 'partial' | 'fail';
 export type FailureOrigin = 'sut' | 'harness' | 'dependency' | 'judge';
+
+/**
+ * Gate outcome, kept apart from execution status: a run can complete and still fail, be insufficient, or not reach a
+ * gate. `failed_threshold` names the bar that failed (or the floor an insufficient run missed).
+ */
+export type GateOutcomeStatus = 'pass' | 'fail' | 'insufficient' | 'not_run' | 'blocked';
+export const GATE_OUTCOMES: readonly GateOutcomeStatus[] = ['pass', 'fail', 'insufficient', 'not_run', 'blocked'];
+export interface GateDenominators { planned: number; attempted: number; scored: number; errors: number }
+export interface GateOutcome {
+  gate: string;
+  outcome: GateOutcomeStatus;
+  /** The preregistered bar in words, e.g. "Wilson upper bound of wrong mints <= 2 per 100,000 list lines". */
+  threshold: string;
+  observed: number | null;
+  denominators: GateDenominators;
+  failed_threshold?: string;
+  reason?: string;
+}
+
+/** The receipt verdict a set of gates implies: pass only when every gate passed; any fail, insufficient or blocked gate fails; otherwise partial. */
+export function verdictFromGates(gates: readonly GateOutcome[]): ReceiptVerdict {
+  if (gates.length && gates.every(g => g.outcome === 'pass')) return 'pass';
+  if (gates.some(g => g.outcome === 'fail' || g.outcome === 'insufficient' || g.outcome === 'blocked')) return 'fail';
+  return 'partial';
+}
+
+export function validateGateOutcomes(gates: unknown): string[] {
+  if (!Array.isArray(gates)) return ['gates must be an array'];
+  const v: string[] = [];
+  for (const g of gates as Array<Record<string, unknown>>) {
+    const d = g?.denominators as Record<string, unknown> | undefined;
+    if (typeof g?.gate !== 'string' || !GATE_OUTCOMES.includes(g.outcome as GateOutcomeStatus) || typeof g.threshold !== 'string') v.push(`gates[]: ${String(g?.gate)} needs gate, outcome (${GATE_OUTCOMES.join('|')}) and threshold`);
+    else if (!d || !['planned', 'attempted', 'scored', 'errors'].every(k => typeof d[k] === 'number' && (d[k] as number) >= 0)) v.push(`gates[]: ${g.gate} needs planned, attempted, scored and errors denominators`);
+    else if ((g.outcome === 'fail' || g.outcome === 'insufficient') && typeof g.failed_threshold !== 'string') v.push(`gates[]: ${g.gate} is ${g.outcome} and must name failed_threshold`);
+  }
+  return v;
+}
 
 export interface ProbeError {
   probe_id: string;
@@ -36,13 +102,115 @@ export interface ProbeError {
 
 export interface JudgeProvenance {
   model: string;
-  temperature: number;
+  /** The temperature sent to the judge: null when the model rejects `temperature` and none was sent. */
+  temperature: number | null;
   rubric_version?: string;
   seed?: number;
 }
 
+/**
+ * How `SourceTreeIdentity.sha256` was computed. `git-index-blob-v1` (written since v0.10.92): sha256 over
+ * (name, git blob id) of every file, with blob ids from git's index for files `git status` reports unchanged and
+ * computed from disk for the rest. `legacy-full-read`: sha256 over (name, size, bytes) of every file read from disk;
+ * receipts written before v0.10.92 carry no `scheme` and use it. Hashes from different schemes are not comparable.
+ */
+export type SourceTreeScheme = 'legacy-full-read' | 'git-index-blob-v1';
+
+export interface SourceTreeIdentity {
+  /** sha256 over every file in `git ls-files -co --exclude-standard` as it sits on disk, computed as `scheme` says. */
+  sha256: string | null;
+  /** Absent on receipts written before v0.10.92; read it with `sourceTreeScheme`. */
+  scheme?: 'git-index-blob-v1';
+  files: number;
+  git_head: string | null;
+  /** True when the working tree differs from git_head; the hash covers the dirty content. */
+  dirty: boolean | null;
+  error?: string;
+}
+
+export interface ProductIdentity {
+  /** Installed alias whose code the runner loaded. */
+  package: 'gbrain' | 'gbrain-cues' | 'gbrain-reader';
+  declared_pin: string | null;
+  declared_sha: string | null;
+  version: string | null;
+  /** Content hash of the installed package directory (regressionPackageHash). */
+  package_sha256: string | null;
+  /** HEAD of the loaded package when it is a git checkout (bun link); null for a packaged install. */
+  loaded_git_head: string | null;
+  error?: string;
+}
+
+export interface ExecutionIdentity {
+  source_tree: SourceTreeIdentity;
+  product: ProductIdentity;
+}
+
+export interface RunAccounting {
+  planned: number;
+  attempted: number;
+  scored: number;
+  /** Probes that could not be scored (provider, harness, judge or product failure). Never counted as misses. */
+  errors: number;
+  /** Scored probes answered wrong; null when the runner does not classify misses. */
+  misses: number | null;
+  source: 'runner' | 'derived';
+}
+
+export interface CostSummary {
+  usd: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  basis: string;
+}
+
+export interface LatencySummary {
+  p50: number;
+  p95: number;
+  n: number;
+  /** What was timed, e.g. per-question import plus search wall time. */
+  basis: string;
+}
+
+export interface DeliveredTokens {
+  tokens: number;
+  basis: string;
+}
+
+export const RESOURCE_ISOLATIONS = ['shared_host', 'exclusive', 'vm', 'container'] as const;
+export type ResourceIsolation = (typeof RESOURCE_ISOLATIONS)[number];
+
+export interface ResourceFloor {
+  cpu_count?: number;
+  mem_mb?: number;
+}
+
+/**
+ * Runtime host/container provenance stamped automatically by writeReceipt()
+ * to surface infrastructure noise without leaking hostnames, usernames, or
+ * machine-local paths (R34).
+ */
+export interface RuntimeEnvProvenance {
+  cpu_count: number;
+  total_mem_mb: number;
+  free_mem_mb: number;
+  loadavg_1m: number;
+  platform: string;
+  arch: string;
+  utc_iso: string;
+  resource_isolation: ResourceIsolation;
+  resource_floor?: ResourceFloor;
+  resource_ceiling_mult?: number;
+}
+
+export interface WriteReceiptOptions {
+  resource_isolation?: ResourceIsolation;
+  resource_floor?: ResourceFloor;
+  resource_ceiling_mult?: number;
+}
+
 export interface Receipt {
-  schema_version: typeof RECEIPT_SCHEMA_VERSION;
+  schema_version: typeof RECEIPT_SCHEMA_VERSION | typeof LEGACY_RECEIPT_SCHEMA_VERSION;
   benchmark_version: string;
   category: string;
   run_status: RunStatus;
@@ -65,6 +233,19 @@ export interface Receipt {
   finished_at: string;
   /** Category-specific payload (metric tables, per-probe rows). */
   data?: Record<string, unknown>;
+  /** v2: which installed alias the runner measured. Default gbrain. */
+  product_package?: ProductIdentity['package'];
+  accounting?: RunAccounting;
+  cost?: CostSummary | null;
+  /** Execution-start attestation of the run's preregistration (eval/runner/prereg.ts). */
+  preregistration_attestation?: import('./prereg.ts').Attestation;
+  latency_ms?: LatencySummary | null;
+  delivered_tokens?: DeliveredTokens | null;
+  execution?: ExecutionIdentity;
+  /** Gate outcomes, separate from run_status (execution). */
+  gates?: GateOutcome[];
+  /** Optional v2 infra-noise runtime provenance populated automatically by writeReceipt(). */
+  runtime_env?: RuntimeEnvProvenance;
 }
 
 const RUN_STATUSES: RunStatus[] = ['completed', 'error', 'skipped', 'not_run'];
@@ -79,7 +260,9 @@ export function validateReceipt(obj: unknown): string[] {
   const v: string[] = [];
   if (!obj || typeof obj !== 'object') return ['receipt is not an object'];
   const r = obj as Record<string, unknown>;
-  if (r.schema_version !== RECEIPT_SCHEMA_VERSION) v.push(`schema_version must be ${RECEIPT_SCHEMA_VERSION}`);
+  if (r.schema_version !== RECEIPT_SCHEMA_VERSION && r.schema_version !== LEGACY_RECEIPT_SCHEMA_VERSION) {
+    v.push(`schema_version must be ${LEGACY_RECEIPT_SCHEMA_VERSION} or ${RECEIPT_SCHEMA_VERSION}`);
+  }
   if (typeof r.benchmark_version !== 'string') v.push('benchmark_version missing');
   if (typeof r.category !== 'string' || r.category === '') v.push('category missing');
   if (!RUN_STATUSES.includes(r.run_status as RunStatus)) v.push(`run_status must be one of ${RUN_STATUSES.join('|')}`);
@@ -108,7 +291,287 @@ export function validateReceipt(obj: unknown): string[] {
     }
   }
   if (typeof r.started_at !== 'string' || typeof r.finished_at !== 'string') v.push('started_at/finished_at missing');
+  if (r.gates !== undefined) v.push(...validateGateOutcomes(r.gates));
+  if (r.runtime_env !== undefined) v.push(...validateRuntimeEnv(r.runtime_env));
+  if (r.schema_version === RECEIPT_SCHEMA_VERSION) v.push(...validateV2(r, false));
   return v;
+}
+
+/**
+ * Validation for a receipt on disk: a v2 file must carry every v2 block.
+ * validateReceipt alone checks a runner-built receipt, whose missing v2
+ * blocks writeReceipt fills in.
+ */
+export function validateStoredReceipt(obj: unknown): string[] {
+  const v = validateReceipt(obj);
+  const r = obj as Record<string, unknown> | null;
+  if (v.length === 0 && r?.schema_version === RECEIPT_SCHEMA_VERSION) v.push(...validateV2(r, true));
+  return v;
+}
+
+/** The scheme a stored source-tree hash used; a receipt without one used the legacy full read. */
+export function sourceTreeScheme(tree: SourceTreeIdentity): SourceTreeScheme {
+  return tree.scheme ?? 'legacy-full-read';
+}
+
+const nonNegative = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const nullableString = (value: unknown) => value === null || typeof value === 'string';
+
+const ALLOWED_RUNTIME_ENV_KEYS = new Set([
+  'cpu_count', 'total_mem_mb', 'free_mem_mb', 'loadavg_1m', 'platform', 'arch',
+  'utc_iso', 'resource_isolation', 'resource_floor', 'resource_ceiling_mult',
+]);
+const ALLOWED_RESOURCE_FLOOR_KEYS = new Set(['cpu_count', 'mem_mb']);
+const FORBIDDEN_RUNTIME_ENV_KEYS = ['hostname', 'host', 'username', 'user', 'homedir', 'home', 'cwd'] as const;
+const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+/** Capture sanitized host/container runtime metrics without hostnames or local paths. */
+export function captureRuntimeEnv(options: WriteReceiptOptions = {}): RuntimeEnvProvenance {
+  const detectedCpus = typeof availableParallelism === 'function' ? availableParallelism() : cpus().length;
+  const cpuCount = Math.max(1, detectedCpus || cpus().length);
+  const totalMemMb = Math.max(0, Math.round(totalmem() / (1024 * 1024)));
+  const freeMemMb = Math.min(totalMemMb, Math.max(0, Math.round(freemem() / (1024 * 1024))));
+  const rawLoad = loadavg()[0];
+  const loadavg1m = Number.isFinite(rawLoad) && rawLoad >= 0 ? Math.round(rawLoad * 100) / 100 : 0;
+  const env: RuntimeEnvProvenance = {
+    cpu_count: cpuCount,
+    total_mem_mb: totalMemMb,
+    free_mem_mb: freeMemMb,
+    loadavg_1m: loadavg1m,
+    platform: process.platform,
+    arch: process.arch,
+    utc_iso: new Date().toISOString(),
+    resource_isolation: options.resource_isolation ?? 'shared_host',
+  };
+  if (options.resource_floor !== undefined) env.resource_floor = options.resource_floor;
+  if (options.resource_ceiling_mult !== undefined) env.resource_ceiling_mult = options.resource_ceiling_mult;
+  return env;
+}
+
+/** Validate optional v2 runtime_env block (accepts absent runtime_env on older receipts). */
+export function validateRuntimeEnv(env: unknown): string[] {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return ['runtime_env must be an object'];
+  const e = env as Record<string, unknown>;
+  const v: string[] = [];
+  for (const key of Object.keys(e)) {
+    if (e[key] === undefined) continue;
+    if ((FORBIDDEN_RUNTIME_ENV_KEYS as readonly string[]).includes(key)) {
+      v.push(`runtime_env must not include host, user, or path field "${key}"`);
+    } else if (!ALLOWED_RUNTIME_ENV_KEYS.has(key)) {
+      v.push(`runtime_env contains undeclared field "${key}"`);
+    }
+  }
+  if (typeof e.cpu_count !== 'number' || !Number.isInteger(e.cpu_count) || e.cpu_count < 1) {
+    v.push('runtime_env.cpu_count must be an integer >= 1');
+  }
+  if (!nonNegative(e.total_mem_mb)) v.push('runtime_env.total_mem_mb must be a finite number >= 0');
+  if (!nonNegative(e.free_mem_mb)) {
+    v.push('runtime_env.free_mem_mb must be a finite number >= 0');
+  } else if (nonNegative(e.total_mem_mb) && (e.free_mem_mb as number) > (e.total_mem_mb as number)) {
+    v.push('runtime_env.free_mem_mb cannot exceed total_mem_mb');
+  }
+  if (!nonNegative(e.loadavg_1m)) v.push('runtime_env.loadavg_1m must be a finite number >= 0');
+  if (typeof e.platform !== 'string' || e.platform.trim() === '' || MACHINE_LOCAL_PATH.test(e.platform)) {
+    v.push('runtime_env.platform must be a non-empty string without machine paths');
+  }
+  if (typeof e.arch !== 'string' || e.arch.trim() === '' || MACHINE_LOCAL_PATH.test(e.arch)) {
+    v.push('runtime_env.arch must be a non-empty string without machine paths');
+  }
+  if (typeof e.utc_iso !== 'string' || !UTC_ISO_RE.test(e.utc_iso) || Number.isNaN(Date.parse(e.utc_iso))) {
+    v.push('runtime_env.utc_iso must be a valid UTC ISO-8601 timestamp');
+  }
+  if (typeof e.resource_isolation !== 'string' || !RESOURCE_ISOLATIONS.includes(e.resource_isolation as ResourceIsolation)) {
+    v.push(`runtime_env.resource_isolation must be one of ${RESOURCE_ISOLATIONS.join('|')}`);
+  }
+  if (e.resource_floor !== undefined) {
+    const floor = e.resource_floor as Record<string, unknown> | null;
+    if (!floor || typeof floor !== 'object' || Array.isArray(floor)) {
+      v.push('runtime_env.resource_floor must be an object with positive cpu_count and/or mem_mb');
+    } else {
+      for (const fk of Object.keys(floor)) {
+        if (floor[fk] === undefined) continue;
+        if (!ALLOWED_RESOURCE_FLOOR_KEYS.has(fk)) {
+          v.push(`runtime_env.resource_floor contains undeclared field "${fk}"`);
+        }
+      }
+      const hasCpu = floor.cpu_count !== undefined;
+      const hasMem = floor.mem_mb !== undefined;
+      if (!hasCpu && !hasMem) v.push('runtime_env.resource_floor must specify cpu_count and/or mem_mb');
+      if (hasCpu && (typeof floor.cpu_count !== 'number' || !Number.isFinite(floor.cpu_count) || floor.cpu_count <= 0)) {
+        v.push('runtime_env.resource_floor.cpu_count must be a finite number > 0');
+      }
+      if (hasMem && (typeof floor.mem_mb !== 'number' || !Number.isFinite(floor.mem_mb) || floor.mem_mb <= 0)) {
+        v.push('runtime_env.resource_floor.mem_mb must be a finite number > 0');
+      }
+    }
+  }
+  if (e.resource_ceiling_mult !== undefined) {
+    if (typeof e.resource_ceiling_mult !== 'number' || !Number.isFinite(e.resource_ceiling_mult) || e.resource_ceiling_mult < 1) {
+      v.push('runtime_env.resource_ceiling_mult must be a finite number >= 1');
+    }
+  }
+  return v;
+}
+
+function validateV2(r: Record<string, unknown>, requireAll: boolean): string[] {
+  const v: string[] = [];
+  const check = (key: string) => requireAll || r[key] !== undefined;
+  const execution = r.execution as Record<string, Record<string, unknown>> | undefined;
+  const tree = execution?.source_tree;
+  const product = execution?.product;
+  if (check('execution') && (!tree || !nullableString(tree.sha256) || !nonNegative(tree.files) || !nullableString(tree.git_head)
+    || !(tree.dirty === null || typeof tree.dirty === 'boolean'))) v.push('v2 execution.source_tree requires sha256, files, git_head, dirty');
+  if (tree && !(tree.scheme === undefined || tree.scheme === 'git-index-blob-v1')) v.push('v2 execution.source_tree.scheme must be git-index-blob-v1 or absent (legacy full read)');
+  if (check('execution') && (!product || !['gbrain', 'gbrain-cues', 'gbrain-reader'].includes(product.package as string) || !nullableString(product.declared_pin)
+    || !nullableString(product.declared_sha) || !nullableString(product.version) || !nullableString(product.package_sha256)
+    || !nullableString(product.loaded_git_head))) v.push('v2 execution.product requires package, declared_pin, declared_sha, version, package_sha256, loaded_git_head');
+  const a = r.accounting as Record<string, unknown> | undefined;
+  if (check('accounting') && (!a || !['planned', 'attempted', 'scored', 'errors'].every(k => nonNegative(a[k])) || !(a.misses === null || nonNegative(a.misses))
+    || !['runner', 'derived'].includes(a.source as string))) {
+    v.push('v2 accounting requires planned, attempted, scored, errors (numbers), misses (number or null), source');
+  } else if (a) {
+    if ((a.attempted as number) > (a.planned as number)) v.push('v2 accounting: attempted exceeds planned');
+    if ((a.scored as number) + (a.errors as number) > (a.attempted as number)) v.push('v2 accounting: scored + errors exceeds attempted');
+    if (a.misses !== null && (a.misses as number) > (a.scored as number)) v.push('v2 accounting: misses exceed scored');
+  }
+  const cost = r.cost as Record<string, unknown> | null | undefined;
+  if (check('cost') && (cost === undefined || (cost !== null && (!nonNegative(cost.usd) || !(cost.input_tokens === null || nonNegative(cost.input_tokens))
+    || !(cost.output_tokens === null || nonNegative(cost.output_tokens)) || typeof cost.basis !== 'string')))) v.push('v2 cost must be null or {usd, input_tokens, output_tokens, basis}');
+  const latency = r.latency_ms as Record<string, unknown> | null | undefined;
+  if (check('latency_ms') && (latency === undefined || (latency !== null && (!nonNegative(latency.p50) || !nonNegative(latency.p95) || !nonNegative(latency.n)
+    || (latency.p95 as number) < (latency.p50 as number) || typeof latency.basis !== 'string')))) v.push('v2 latency_ms must be null or {p50 <= p95, n, basis}');
+  const delivered = r.delivered_tokens as Record<string, unknown> | null | undefined;
+  if (check('delivered_tokens') && (delivered === undefined || (delivered !== null && (!nonNegative(delivered.tokens) || typeof delivered.basis !== 'string')))) {
+    v.push('v2 delivered_tokens must be null or {tokens, basis}');
+  }
+  return v;
+}
+
+const REPO_ROOT = resolve(import.meta.dir, '../..');
+const identityCache = new Map<string, unknown>();
+
+/** A git command's output, or null when it fails. The file listing passed 1 MB (execFileSync's default buffer) as the repo grew, so the buffer is raised. */
+function gitText(cwd: string, args: string[], trim = true): string | null {
+  try {
+    const out = execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 });
+    return trim ? out.trim() : out;
+  } catch { return null; }
+}
+
+/**
+ * Hash the evals tree as it sits on disk: tracked plus untracked non-ignored files, dirty edits included.
+ * Only files that differ from git's index are read, so the cost follows the edit, not the 1.7 GB of committed
+ * artifacts. A result is cached only when every git call succeeded; a failed or interrupted call is reported, not kept.
+ */
+export function sourceTreeIdentity(root = REPO_ROOT): SourceTreeIdentity {
+  const key = `tree:${root}`;
+  if (identityCache.has(key)) return identityCache.get(key) as SourceTreeIdentity;
+  const listing = gitText(root, ['ls-files', '-z', '-co', '--exclude-standard']);
+  if (listing === null) return { sha256: null, scheme: 'git-index-blob-v1', files: 0, git_head: null, dirty: null, error: 'not a git checkout; source tree not hashed' };
+  const files = [...new Set(listing.split('\0').filter(Boolean))].sort();
+  const staged = gitText(root, ['ls-files', '-z', '-s'], false);
+  const status = gitText(root, ['status', '-z', '--porcelain=v1', '--untracked-files=all'], false);
+  const head = gitText(root, ['rev-parse', 'HEAD']);
+  if (staged === null || status === null) return { sha256: null, scheme: 'git-index-blob-v1', files: files.length, git_head: head, dirty: null, error: 'git index or status unreadable; source tree not hashed' };
+  const indexBlob = new Map<string, string>();
+  for (const entry of staged.split('\0').filter(Boolean)) {
+    const [meta, name] = entry.split('\t');
+    const [mode, blob, stage] = meta.split(' ');
+    if (stage === '0' && (mode === '100644' || mode === '100755')) indexBlob.set(name, blob);
+  }
+  const changed = new Set<string>();
+  const entries = status.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    if (!entries[i]) continue;
+    changed.add(entries[i].slice(3));
+    if (/[RC]/.test(entries[i].slice(0, 2))) changed.add(entries[++i]);
+  }
+  const hash = createHash('sha256');
+  for (const name of files) {
+    const path = join(root, name);
+    let blob = changed.has(name) ? undefined : indexBlob.get(name);
+    if (blob === undefined && existsSync(path) && lstatSync(path).isFile()) {
+      const bytes = readFileSync(path);
+      blob = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    }
+    hash.update(`${Buffer.byteLength(name)}:${name}:${blob ?? 'deleted'}:`);
+  }
+  const identity: SourceTreeIdentity = { sha256: hash.digest('hex'), scheme: 'git-index-blob-v1', files: files.length, git_head: head, dirty: status !== '' };
+  identityCache.set(key, identity);
+  return identity;
+}
+
+/** Identity of an installed gbrain alias: declared pin, version and content hash of what is on disk. */
+export function productIdentity(pkg: ProductIdentity['package'] = 'gbrain', root = REPO_ROOT): ProductIdentity {
+  const key = `product:${root}:${pkg}`;
+  if (identityCache.has(key)) return identityCache.get(key) as ProductIdentity;
+  const identity: ProductIdentity = { package: pkg, declared_pin: null, declared_sha: null, version: null, package_sha256: null, loaded_git_head: null };
+  const errors: string[] = [];
+  try {
+    identity.declared_pin = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).dependencies?.[pkg] ?? null;
+    identity.declared_sha = /#([a-f0-9]{40})$/.exec(identity.declared_pin ?? '')?.[1] ?? null;
+  } catch (error) { errors.push(`declared pin unreadable: ${String(error)}`); }
+  const packagePath = join(root, 'node_modules', pkg);
+  try {
+    identity.version = JSON.parse(readFileSync(join(packagePath, 'package.json'), 'utf8')).version ?? null;
+    const top = gitText(packagePath, ['rev-parse', '--show-toplevel']);
+    if (top !== null && resolve(top) === resolve(packagePath)) identity.loaded_git_head = gitText(packagePath, ['rev-parse', 'HEAD']);
+  } catch (error) { errors.push(`package unreadable: ${String(error)}`); }
+  try { identity.package_sha256 = regressionPackageHash(packagePath); }
+  catch (error) { errors.push(`package not hashed: ${String(error)}`); }
+  if (errors.length) identity.error = errors.join('; ');
+  identityCache.set(key, identity);
+  return identity;
+}
+
+/**
+ * v2 cost and delivered-token blocks for a run the runner KNOWS sent no paid
+ * request and ran no model (hermetic runners, stub transports). Measured
+ * zero, not unknown: use null when spend was possible but not recorded.
+ */
+export function noModelSpend(basis: string): { cost: CostSummary; delivered_tokens: DeliveredTokens } {
+  return { cost: { usd: 0, input_tokens: 0, output_tokens: 0, basis }, delivered_tokens: { tokens: 0, basis } };
+}
+
+/**
+ * A gate override from the environment: a number in (0, 1], or undefined when
+ * unset. Anything else throws, so `CAT18_MIN_RECALL=abc` can no longer become
+ * NaN and pass every comparison (audit A-23).
+ */
+export function gateFromEnv(name: string, env: Record<string, string | undefined> = process.env): number | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0 || value > 1) throw new Error(`${name} must be a number in (0, 1], got ${JSON.stringify(raw)}`);
+  return value;
+}
+
+/** Nearest-rank percentile summary; null for an empty sample. */
+export function latencySummary(samplesMs: readonly number[], basis: string): LatencySummary | null {
+  const sorted = samplesMs.filter(Number.isFinite).slice().sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  const rank = (p: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))];
+  return { p50: rank(0.5), p95: rank(0.95), n: sorted.length, basis };
+}
+
+/** Default accounting from the v1 core: every distinct errored probe counts once, never as a miss. */
+export function deriveAccounting(receipt: Pick<Receipt, 'n_total' | 'n_scored' | 'errors'>): RunAccounting {
+  const errors = new Set(receipt.errors.map(e => e.probe_id)).size;
+  const attempted = Math.min(receipt.n_total, receipt.n_scored + errors);
+  return { planned: receipt.n_total, attempted, scored: receipt.n_scored, errors: Math.min(errors, attempted - receipt.n_scored), misses: null, source: 'derived' };
+}
+
+/** Fill every v2 block a runner did not supply. Idempotent on a v2 receipt. */
+export function upgradeReceipt(input: Receipt): Receipt {
+  return {
+    ...input,
+    schema_version: RECEIPT_SCHEMA_VERSION,
+    accounting: input.accounting ?? deriveAccounting(input),
+    cost: input.cost ?? null,
+    latency_ms: input.latency_ms ?? null,
+    delivered_tokens: input.delivered_tokens ?? null,
+    execution: input.execution ?? { source_tree: sourceTreeIdentity(), product: productIdentity(input.product_package ?? 'gbrain') },
+  };
 }
 
 /** Canonical receipt location for a category run. */
@@ -116,9 +579,65 @@ export function receiptPath(category: string, reportsDir = join(process.cwd(), '
   return join(reportsDir, category, 'receipt.json');
 }
 
-/** Atomic write: validate, write temp file in the same dir, rename over target. */
-export function writeReceipt(path: string, receipt: Receipt): void {
-  const violations = validateReceipt(receipt);
+/** Machine-local path prefixes a committed receipt must not carry. */
+export const MACHINE_LOCAL_PATH = /(?:^|[\s"'=(:,\[])(?:\/home\/[^/\s"']+\/|\/Users\/[^/\s"']+\/|\/root\/|\/private\/var\/|\/var\/folders\/|\/tmp\/|[A-Za-z]:\\Users\\)/;
+
+function scrubString(value: string, prefixes: ReadonlyArray<readonly [string, string]>): string {
+  let out = value;
+  for (const [prefix, replacement] of prefixes) out = out.split(prefix).join(replacement);
+  return out;
+}
+
+/**
+ * Rewrite checkout, home and temp paths in every string of a JSON value. `extra` prefix pairs (a runner's own
+ * known paths, such as a gbrain checkout) apply first, longest prefix first.
+ */
+export function scrubMachinePaths<T>(value: T, root = REPO_ROOT, home = homedir(), tmp = tmpdir(), extra: ReadonlyArray<readonly [string, string]> = []): T {
+  const pairs: Array<readonly [string, string]> = [...[...extra].sort((a, b) => b[0].length - a[0].length), [`${root}/`, ''], [root, '.']];
+  if (tmp) pairs.push([`${tmp}/`, '<tmp>/'], ['/tmp/', '<tmp>/']);
+  if (home) pairs.push([`${home}/`, '~/']);
+  const prefixes = pairs.filter(([prefix]) => prefix.length > 1);
+  const visit = (value: unknown): unknown => {
+    // Serialize first (Dates and other toJSON values), exactly as JSON.stringify will.
+    const v = value && typeof value === 'object' && typeof (value as { toJSON?: unknown }).toJSON === 'function' ? (value as { toJSON: () => unknown }).toJSON() : value;
+    if (typeof v === 'string') return scrubString(v, prefixes);
+    if (Array.isArray(v)) return v.map(visit);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, child]) => [k, visit(child)]));
+    return v;
+  };
+  return visit(value) as T;
+}
+
+/** Write a published JSON file with checkout, home and temp paths rewritten, and Capy scratch paths as `<work>/`. */
+export function writeScrubbedJson(path: string, value: unknown, home = homedir(), root = REPO_ROOT): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(scrubPublished(value, home, root), null, 2) + '\n');
+}
+
+/** The same rewrites for published text, such as a launcher log. */
+export function scrubPathsText(text: string, home = homedir(), root = REPO_ROOT): string {
+  return scrubPublished(text, home, root);
+}
+
+function scrubPublished<T>(value: T, home: string, root: string): T {
+  return scrubMachinePaths(value, root, home, tmpdir(), [[`${root}/`, ''], [root, '.'], [`${home}/.capy/work/`, '<work>/']]);
+}
+
+/** Atomic write: populate runtime_env, upgrade to v2, scrub machine-local paths, validate, write temp file in the same dir, rename over target. */
+export function writeReceipt(path: string, input: Receipt, options?: WriteReceiptOptions): void {
+  let runtimeEnv = input.runtime_env;
+  if (runtimeEnv === undefined) {
+    runtimeEnv = captureRuntimeEnv(options);
+  } else if (options && typeof runtimeEnv === 'object' && runtimeEnv !== null && !Array.isArray(runtimeEnv)) {
+    runtimeEnv = {
+      ...runtimeEnv,
+      ...(options.resource_isolation !== undefined ? { resource_isolation: options.resource_isolation } : {}),
+      ...(options.resource_floor !== undefined ? { resource_floor: options.resource_floor } : {}),
+      ...(options.resource_ceiling_mult !== undefined ? { resource_ceiling_mult: options.resource_ceiling_mult } : {}),
+    };
+  }
+  const receipt = scrubMachinePaths(upgradeReceipt({ ...input, runtime_env: runtimeEnv }), REPO_ROOT, '', '');
+  const violations = validateStoredReceipt(receipt);
   if (violations.length > 0) {
     throw new Error(`refusing to write invalid receipt (${receipt.category}): ${violations.join('; ')}`);
   }
@@ -131,7 +650,16 @@ export function writeReceipt(path: string, receipt: Receipt): void {
 /** Read + validate. Throws with the violation list on an invalid receipt. */
 export function loadReceipt(path: string): Receipt {
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-  const violations = validateReceipt(parsed);
+  const violations = validateStoredReceipt(parsed);
   if (violations.length > 0) throw new Error(`invalid receipt at ${path}: ${violations.join('; ')}`);
   return parsed as Receipt;
+}
+
+if (import.meta.main) {
+  const [command, file] = process.argv.slice(2);
+  if (command !== 'scrub' || !file) {
+    console.error('usage: bun eval/runner/receipt.ts scrub <receipt.json>');
+    process.exit(2);
+  }
+  writeFileSync(file, JSON.stringify(scrubMachinePaths(JSON.parse(readFileSync(file, 'utf8'))), null, 2) + '\n');
 }

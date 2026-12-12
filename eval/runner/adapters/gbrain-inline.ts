@@ -22,15 +22,26 @@
  * needs the raw keyword arm on the SAME brain the gbrain arm searches.
  */
 
-import { PGLiteEngine } from 'gbrain/pglite-engine';
-import { runExtract } from 'gbrain/extract';
-import { hybridSearch } from 'gbrain/search/hybrid';
-import { importFromContent } from 'gbrain/import-file';
-import { configureGateway, diagnoseEmbedding } from 'gbrain/ai/gateway';
+import * as enginePackage from 'gbrain/pglite-engine';
+import * as extractPackage from 'gbrain/extract';
+import * as searchPackage from 'gbrain/search/hybrid';
+import * as importPackage from 'gbrain/import-file';
+import * as gatewayPackage from 'gbrain/ai/gateway';
+import { join } from 'node:path';
+import { assertEmbedded } from '../import-embedded.ts';
 import type { HybridSearchMeta, SearchResult } from 'gbrain/types';
 import type { Adapter, AdapterConfig, BrainState, Page, PublicQuery, RankedDoc } from '../types.ts';
 import { pagesInResultOrder } from './page-results.ts';
-import { recordSearchObservation, searchObservation, type SearchObservedStats } from '../retrieval-pins.ts';
+import {
+  gatewayEnvForRetrieval,
+  isRetrievalEmbedderOverridden,
+  localProviderBaseUrls,
+  recordSearchObservation,
+  searchObservation,
+  type SearchObservedStats,
+} from '../retrieval-pins.ts';
+import { openScratchEvalEngine, type EvalEngineKind, type ScratchEvalEngine } from '../eval-engine.ts';
+import { resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 
 export interface GbrainInlineOptions {
   /** Top-K page results returned per query. */
@@ -51,10 +62,63 @@ export interface GbrainInlineOptions {
    * provider (spending with a real key, a 401 with the dummy key).
    */
   expectStubTransport?: boolean;
+  /**
+   * Installed alias to load every gbrain module from. Memory-cue experiments
+   * pass 'gbrain-cues' so the engine, search, import and gateway all come
+   * from the cue build; everything else measures the pinned 'gbrain'.
+   */
+  productPackage?: 'gbrain' | 'gbrain-cues';
+  /**
+   * Absolute gbrain root (a copied `--gbrain` overlay from gbrain-under-test.ts)
+   * to load every module from by path. Overrides productPackage.
+   */
+  productRoot?: string;
+  /**
+   * false: import without embeddings (`noEmbed`), the keyless keyword-only
+   * brain a user gets with no provider key. Default true, which requires
+   * every page to embed.
+   */
+  embed?: boolean;
+  /**
+   * Storage engine for the brain. Omitted: the in-memory PGLite brain this
+   * adapter always built (unchanged default). Set: the brain opens through
+   * eval-engine.ts's openScratchEvalEngine, the same factory path gbrain uses
+   * (postgres: a fresh scratch database under pgAdminUrl, dropped at
+   * teardown; rust: a temp-dir store created by `gbrain init`). Every other
+   * step (import, extract, hybridSearch) is identical across engines.
+   */
+  engine?: { kind: EvalEngineKind; pgAdminUrl?: string };
+}
+
+interface ProductModules {
+  PGLiteEngine: typeof enginePackage.PGLiteEngine;
+  runExtract: typeof extractPackage.runExtract;
+  hybridSearch: typeof searchPackage.hybridSearch;
+  importFromContent: typeof importPackage.importFromContent;
+  configureGateway: typeof gatewayPackage.configureGateway;
+  diagnoseEmbedding: typeof gatewayPackage.diagnoseEmbedding;
+}
+
+async function loadProduct(pkg: 'gbrain' | 'gbrain-cues', root?: string): Promise<ProductModules> {
+  const [engine, extract, search, importer, gateway] = root !== undefined
+    ? await Promise.all([
+      import(join(root, 'src/core/pglite-engine.ts')) as Promise<typeof enginePackage>, import(join(root, 'src/commands/extract.ts')) as Promise<typeof extractPackage>,
+      import(join(root, 'src/core/search/hybrid.ts')) as Promise<typeof searchPackage>, import(join(root, 'src/core/import-file.ts')) as Promise<typeof importPackage>,
+      import(join(root, 'src/core/ai/gateway.ts')) as Promise<typeof gatewayPackage>,
+    ])
+    : pkg === 'gbrain'
+    ? [enginePackage, extractPackage, searchPackage, importPackage, gatewayPackage]
+    : await Promise.all([
+      import(`${pkg}/pglite-engine`) as Promise<typeof enginePackage>, import(`${pkg}/extract`) as Promise<typeof extractPackage>,
+      import(`${pkg}/search/hybrid`) as Promise<typeof searchPackage>, import(`${pkg}/import-file`) as Promise<typeof importPackage>,
+      import(`${pkg}/ai/gateway`) as Promise<typeof gatewayPackage>,
+    ]);
+  return { PGLiteEngine: engine.PGLiteEngine, runExtract: extract.runExtract, hybridSearch: search.hybridSearch,
+    importFromContent: importer.importFromContent, configureGateway: gateway.configureGateway, diagnoseEmbedding: gateway.diagnoseEmbedding };
 }
 
 /** Throw unless gbrain's test embed transport is installed (see GbrainInlineOptions.expectStubTransport). */
-export function assertStubEmbedTransport(where: string): void {
+export function assertStubEmbedTransport(where: string, diagnoseEmbedding = gatewayPackage.diagnoseEmbedding): void {
   const d = diagnoseEmbedding();
   if (!d.ok || d.provider !== '<test-transport>') {
     throw new Error(
@@ -108,7 +172,10 @@ const GC_EVERY_PAGES = 40;
 const GC_EVERY_QUERIES = 25;
 
 interface InlineState {
-  engine: PGLiteEngine;
+  engine: enginePackage.PGLiteEngine;
+  /** Set when the brain came from openScratchEvalEngine; close() also drops the scratch store. */
+  scratch?: ScratchEvalEngine;
+  product: ProductModules;
   resolvedConfig: Record<string, string>;
   observed: InlineObservedStats;
 }
@@ -124,74 +191,99 @@ export class GbrainInlineAdapter implements Adapter {
 
   async init(rawPages: Page[], _config: AdapterConfig): Promise<BrainState> {
     // v0.40+ requires the gateway configured before any embed call —
-    // importFromContent embeds inline and its failure PROPAGATES.
-    configureGateway({
-      embedding_model: this.opts.embeddingModel ?? 'openai:text-embedding-3-large',
-      embedding_dimensions: this.opts.embeddingDimensions ?? 1536,
-      env: process.env as Record<string, string | undefined>,
+    // Imports embed inline; assertEmbedded turns a deferred embedding into a throw.
+    const product = await loadProduct(this.opts.productPackage ?? 'gbrain', this.opts.productRoot);
+    const embeddingModel = this.opts.embeddingModel ?? 'openai:text-embedding-3-large';
+    const embeddingDimensions = this.opts.embeddingDimensions ?? 1536;
+    const baseUrls = localProviderBaseUrls(process.env);
+    const allowKeyless = isRetrievalEmbedderOverridden(embeddingModel, embeddingDimensions, process.env);
+    product.configureGateway({
+      embedding_model: embeddingModel,
+      embedding_dimensions: embeddingDimensions,
+      env: gatewayEnvForRetrieval(process.env, allowKeyless),
+      ...(Object.keys(baseUrls).length > 0 ? { base_urls: baseUrls } : {}),
     });
-    if (this.opts.expectStubTransport) assertStubEmbedTransport('init');
+    if (this.opts.expectStubTransport) assertStubEmbedTransport('init', product.diagnoseEmbedding);
 
-    const engine = new PGLiteEngine();
-    await engine.connect({});
-    await engine.initSchema();
-
-    const resolvedConfig: Record<string, string> = {};
-    for (const [key, value] of Object.entries(this.opts.searchConfig ?? {})) {
-      await engine.setConfig(key, value);
-      resolvedConfig[key] = value;
+    let scratch: ScratchEvalEngine | undefined;
+    let engine: enginePackage.PGLiteEngine;
+    if (this.opts.engine) {
+      if (this.opts.productPackage === 'gbrain-cues') throw new Error('[gbrain-inline] engine selection supports the gbrain package or a productRoot overlay, not gbrain-cues');
+      const gut = this.opts.productRoot !== undefined ? { ...resolveGbrainUnderTest(null), root: this.opts.productRoot } : resolveGbrainUnderTest(null);
+      scratch = await openScratchEvalEngine({ gut, kind: this.opts.engine.kind, label: 'gbinline', pgAdminUrl: this.opts.engine.pgAdminUrl });
+      // Typed as PGLiteEngine for the existing call sites; every call below is on the shared BrainEngine interface.
+      engine = scratch.engine as unknown as enginePackage.PGLiteEngine;
+    } else {
+      engine = new product.PGLiteEngine();
+      await engine.connect({});
+      await engine.initSchema();
     }
 
-    const origLog = console.log;
-    const origErr = console.error;
-    console.log = () => {};
-    console.error = () => {};
     try {
-      let imported = 0;
-      for (const p of rawPages) {
-        const fm: string[] = [
-          `---`,
-          `type: ${p.type}`,
-          `title: ${JSON.stringify(p.title)}`,
-          `---`,
-          '',
-          `# ${p.title}`,
-          '',
-          p.compiled_truth,
-        ];
-        if (p.timeline && p.timeline.trim().length > 0) {
-          fm.push('', '## Timeline', '', p.timeline);
+      const resolvedConfig: Record<string, string> = {};
+      for (const [key, value] of Object.entries(this.opts.searchConfig ?? {})) {
+        await engine.setConfig(key, value);
+        resolvedConfig[key] = value;
+      }
+
+      const origLog = console.log;
+      const origErr = console.error;
+      console.log = () => {};
+      console.error = () => {};
+      try {
+        let imported = 0;
+        for (const p of rawPages) {
+          const fm: string[] = [
+            `---`,
+            `type: ${p.type}`,
+            `title: ${JSON.stringify(p.title)}`,
+            `---`,
+            '',
+            `# ${p.title}`,
+            '',
+            p.compiled_truth,
+          ];
+          if (p.timeline && p.timeline.trim().length > 0) {
+            fm.push('', '## Timeline', '', p.timeline);
+          }
+          if (this.opts.embed === false) await product.importFromContent(engine, p.slug, fm.join('\n'), { noEmbed: true });
+          else assertEmbedded(await product.importFromContent(engine, p.slug, fm.join('\n')), p.slug);
+          imported += 1;
+          if (imported % GC_EVERY_PAGES === 0) gcNow();
         }
-        await importFromContent(engine, p.slug, fm.join('\n'));
-        imported += 1;
-        if (imported % GC_EVERY_PAGES === 0) gcNow();
-      }
-      gcNow();
-      if (this.opts.extract !== false) {
-        await runExtract(engine, ['links', '--source', 'db']);
-        await runExtract(engine, ['timeline', '--source', 'db']);
         gcNow();
+        if (this.opts.extract !== false) {
+          await product.runExtract(engine, ['links', '--source', 'db']);
+          await product.runExtract(engine, ['timeline', '--source', 'db']);
+          gcNow();
+        }
+      } finally {
+        console.log = origLog;
+        console.error = origErr;
       }
-    } finally {
-      console.log = origLog;
-      console.error = origErr;
+      return {
+        engine,
+        ...(scratch ? { scratch } : {}),
+        product,
+        resolvedConfig,
+        observed: { queries: 0, rerank_scored_queries: 0, keyword_arm_confidence_stamped: 0, keyword_arm_confidence_downweighted: 0 },
+      } satisfies InlineState;
+    } catch (err) {
+      // A failed import or extract must not leave a scratch database or store behind.
+      await scratch?.close();
+      throw err;
     }
-    return {
-      engine,
-      resolvedConfig,
-      observed: { queries: 0, rerank_scored_queries: 0, keyword_arm_confidence_stamped: 0, keyword_arm_confidence_downweighted: 0 },
-    } satisfies InlineState;
   }
 
   async query(q: PublicQuery, state: BrainState): Promise<RankedDoc[]> {
-    const { engine, observed, resolvedConfig } = state as InlineState;
-    if (this.opts.expectStubTransport && observed.queries === 0) assertStubEmbedTransport('query');
+    const { engine, product, observed, resolvedConfig } = state as InlineState;
+    if (this.opts.expectStubTransport && observed.queries === 0) assertStubEmbedTransport('query', product.diagnoseEmbedding);
     let meta: HybridSearchMeta | undefined;
     let relationalMeta: unknown;
     let chunkResults: SearchResult[] = [];
     let error: unknown;
     try {
-      chunkResults = await hybridSearch(engine, q.text, {
+      chunkResults = await product.hybridSearch(engine, q.text, {
         limit: this.opts.topK * 6, onMeta: m => { meta = m; },
         onRelationalMeta: m => { relationalMeta = m; },
       });
@@ -220,12 +312,14 @@ export class GbrainInlineAdapter implements Adapter {
   }
 
   /** The live engine behind a BrainState — for calibration scripts that need the raw arms on the same brain. */
-  engineOf(state: BrainState): PGLiteEngine {
+  engineOf(state: BrainState): enginePackage.PGLiteEngine {
     return (state as InlineState).engine;
   }
 
   async teardown(state: BrainState): Promise<void> {
-    await (state as InlineState).engine.disconnect();
+    const { engine, scratch } = state as InlineState;
+    if (scratch) await scratch.close();
+    else await engine.disconnect();
     // PGlite finalizes its close one microtask after disconnect() resolves;
     // only then is the ~1 GB WebAssembly.Memory unreachable. Yield one
     // event-loop turn, then collect, so the memory is returned BEFORE the

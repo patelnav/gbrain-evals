@@ -1,0 +1,168 @@
+{
+  "skill": "fact-check",
+  "seed": 30013,
+  "knobs": {
+    "seed": 30001,
+    "chain_depth": {
+      "min": 4,
+      "max": 5
+    },
+    "lookalike_pairs": {
+      "companies": 20,
+      "people": 24
+    },
+    "distractor_count": 6
+  },
+  "candidates": {
+    "superseded": 1038,
+    "compound": 261,
+    "not-founder": 118,
+    "absent": 110,
+    "role-on-date": 79,
+    "three-hop": 61,
+    "lookalike-founder": 48
+  },
+  "dropped_by_oracle": 0,
+  "dropped_by_solvability": 0,
+  "dropped_by_degenerate": 0,
+  "dropped": [],
+  "capacity": [
+    {
+      "family": "superseded",
+      "held_out": false,
+      "candidates": 1038,
+      "confirmed": 1038,
+      "quota": {
+        "train": 6,
+        "sel": 6,
+        "gate": 5,
+        "test": 12
+      },
+      "placed": {
+        "train": 6,
+        "sel": 6,
+        "gate": 5,
+        "test": 12
+      },
+      "short": 0
+    },
+    {
+      "family": "compound",
+      "held_out": false,
+      "candidates": 261,
+      "confirmed": 261,
+      "quota": {
+        "train": 6,
+        "sel": 6,
+        "gate": 5,
+        "test": 12
+      },
+      "placed": {
+        "train": 6,
+        "sel": 6,
+        "gate": 5,
+        "test": 12
+      },
+      "short": 0
+    },
+    {
+      "family": "not-founder",
+      "held_out": false,
+      "candidates": 118,
+      "confirmed": 118,
+      "quota": {
+        "train": 6,
+        "sel": 6,
+        "gate": 4,
+        "test": 12
+      },
+      "placed": {
+        "train": 6,
+        "sel": 6,
+        "gate": 4,
+        "test": 12
+      },
+      "short": 0
+    },
+    {
+      "family": "absent",
+      "held_out": false,
+      "candidates": 110,
+      "confirmed": 110,
+      "quota": {
+        "train": 6,
+        "sel": 6,
+        "gate": 4,
+        "test": 12
+      },
+      "placed": {
+        "train": 6,
+        "sel": 6,
+        "gate": 4,
+        "test": 12
+      },
+      "short": 0
+    },
+    {
+      "family": "role-on-date",
+      "held_out": true,
+      "candidates": 79,
+      "confirmed": 79,
+      "quota": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "placed": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "short": 0
+    },
+    {
+      "family": "three-hop",
+      "held_out": true,
+      "candidates": 61,
+      "confirmed": 61,
+      "quota": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "placed": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "short": 0
+    },
+    {
+      "family": "lookalike-founder",
+      "held_out": true,
+      "candidates": 48,
+      "confirmed": 48,
+      "quota": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "placed": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "short": 0
+    }
+  ],
+  "groups": 138,
+  "largest_group": 3,
+  "unused_candidates": 1535,
+  "assembly_attempt": 0
+}

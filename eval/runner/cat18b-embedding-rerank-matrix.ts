@@ -1,8 +1,8 @@
 /**
  * BrainBench Cat 18b — embedding × reranker matrix on synthetic-v1.
  *
- * Six cells: {OpenAI 1536d, Voyage 1024d, ZeroEntropy zembed-1 2560d} ×
- * {reranker off, zerank-2 on}. Cat 18 (parent) is the embedder-only
+ * Four cells: {OpenAI 1536d, Voyage 1024d} ×
+ * {reranker off, Voyage rerank-2.5 on}. Cat 18 (parent) is the embedder-only
  * baseline; this matrix isolates what the cross-encoder reranker adds on
  * top of each embedder.
  *
@@ -19,9 +19,7 @@
  * Every '+rerank' query is checked for stamped rerank_score; a query where
  * the reranker verifiably did not run is recorded as a dependency failure
  * and the cell is marked invalid — a broken key can no longer publish
- * unreranked numbers under a '+rerank' label (audit cats18-21-06). Note:
- * zerank-2's hosted API sunsets 2026-09-04; live runs after that date will
- * correctly report every '+rerank' cell as degraded.
+ * unreranked numbers under a reranked label (audit cats18-21-06).
  * LEGITIMATELY SEEDED/STUBBED: the synthetic-v1 corpus + derived queries
  * (fixtures); under --stub, the embed transport (deterministic feature-hash
  * vectors) AND the rerank HTTP transport (deterministic token-overlap
@@ -53,7 +51,7 @@ import { writeFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from 'gbrain/pglite-engine';
-import { importFromContent } from 'gbrain/import-file';
+import { importFromContentEmbedded } from './import-embedded.ts';
 import {
   configureGateway,
   __setEmbedTransportForTests,
@@ -66,8 +64,13 @@ import { percentile } from './metrics.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
 import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt } from './receipt.ts';
 import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-version.ts';
+import { budgetOptionsFrom, receiptCost, startPaidRun, type BudgetOptions, type BudgetRun } from './budget-ledger.ts';
+import { attestPreregistration, type Attestation } from './prereg.ts';
 import {
   scoreQuery,
+  queryEvidence,
+  recordQueryFailure,
+  type QueryEvidence,
   makeHashEmbedTransport,
   computeVerdict,
   K,
@@ -81,7 +84,9 @@ export const CAT18B_CATEGORY = 'cat18b-embedding-rerank-matrix';
 export const PRICING: Record<string, number> = {
   'openai:text-embedding-3-large': 0.13,
   'voyage:voyage-3-large': 0.18,
-  'zeroentropyai:zembed-1': 0.05,
+  'voyage:voyage-4': 0.06,
+  'voyage:voyage-4-large': 0.12,
+  'ollama:qwen3-embedding:8b': 0,
 };
 
 /**
@@ -104,14 +109,45 @@ export interface ProviderSpec {
   reranker: string | null;
 }
 
+/**
+ * The 2026-10 matrix (W6): gbrain's supported embedders, each with and without
+ * Voyage rerank-2.5. The local cell embeds through Ollama on a machine reached
+ * at OLLAMA_BASE_URL (gbrain's ollama recipe); with the hosted reranker it is
+ * "local embedding, hosted reranking", never "local".
+ */
 export const CELLS: ProviderSpec[] = [
-  { name: 'openai-1536',        embedder: 'openai:text-embedding-3-large', embed_dim: 1536, reranker: null },
-  { name: 'openai-1536+rerank', embedder: 'openai:text-embedding-3-large', embed_dim: 1536, reranker: 'zeroentropyai:zerank-2' },
-  { name: 'voyage-1024',        embedder: 'voyage:voyage-3-large',         embed_dim: 1024, reranker: null },
-  { name: 'voyage-1024+rerank', embedder: 'voyage:voyage-3-large',         embed_dim: 1024, reranker: 'zeroentropyai:zerank-2' },
-  { name: 'ze-2560',            embedder: 'zeroentropyai:zembed-1',        embed_dim: 2560, reranker: null },
-  { name: 'ze-2560+rerank',     embedder: 'zeroentropyai:zembed-1',        embed_dim: 2560, reranker: 'zeroentropyai:zerank-2' },
+  { name: 'voyage-4',                embedder: 'voyage:voyage-4',               embed_dim: 1024, reranker: null },
+  { name: 'voyage-4+rerank',         embedder: 'voyage:voyage-4',               embed_dim: 1024, reranker: 'voyage:rerank-2.5' },
+  { name: 'voyage-4-large',          embedder: 'voyage:voyage-4-large',         embed_dim: 1024, reranker: null },
+  { name: 'voyage-4-large+rerank',   embedder: 'voyage:voyage-4-large',         embed_dim: 1024, reranker: 'voyage:rerank-2.5' },
+  { name: 'openai-1536',             embedder: 'openai:text-embedding-3-large', embed_dim: 1536, reranker: null },
+  { name: 'openai-1536+rerank',      embedder: 'openai:text-embedding-3-large', embed_dim: 1536, reranker: 'voyage:rerank-2.5' },
+  { name: 'qwen3-local',             embedder: 'ollama:qwen3-embedding:8b',     embed_dim: 4096, reranker: null },
+  { name: 'qwen3-local+rerank',      embedder: 'ollama:qwen3-embedding:8b',     embed_dim: 4096, reranker: 'voyage:rerank-2.5' },
 ];
+
+/** The September matrix's `voyage-3-large` cells, kept selectable by name for historical reproduction. */
+export const LEGACY_CELLS: ProviderSpec[] = [
+  { name: 'voyage-1024',        embedder: 'voyage:voyage-3-large', embed_dim: 1024, reranker: null },
+  { name: 'voyage-1024+rerank', embedder: 'voyage:voyage-3-large', embed_dim: 1024, reranker: 'voyage:rerank-2.5' },
+];
+
+/**
+ * Pre-run estimate: corpus embedding at list price per cell, plus, for a
+ * reranked cell, every query reranking the full fetch at about 400 tokens a
+ * passage. An estimate only; the ledger reserves each request's worst case.
+ */
+export function estimateMatrixUsd(specs: ProviderSpec[], totalChars: number, queries: number): number {
+  return specs.reduce((usd, s) => usd + (totalChars / 3.5 / 1e6) * (PRICING[s.embedder] ?? 0)
+    + (s.reranker ? queries * CHUNK_FETCH * 400 / 1e6 * 0.05 : 0), 0);
+}
+
+/** Where a cell's text goes: the embedder's host and, with a reranker, the reranker's. */
+export function dataEgress(spec: ProviderSpec): string {
+  const local = spec.embedder.startsWith('ollama:');
+  if (!spec.reranker) return local ? 'local embedding: no text leaves the machine' : 'hosted embedding: text goes to the embedding provider';
+  return local ? 'local embedding, hosted reranking: queries and candidate passages go to the reranker' : 'hosted embedding, hosted reranking';
+}
 
 /** The reranker-axis keys — the ONLY config that differs between ± pairs. */
 export function rerankAxisConfig(spec: ProviderSpec): Record<string, string> {
@@ -128,7 +164,9 @@ export function rerankAxisConfig(spec: ProviderSpec): Record<string, string> {
 const EMBEDDER_ENV_KEY: Record<string, string> = {
   'openai:text-embedding-3-large': 'OPENAI_API_KEY',
   'voyage:voyage-3-large': 'VOYAGE_API_KEY',
-  'zeroentropyai:zembed-1': 'ZEROENTROPY_API_KEY',
+  'voyage:voyage-4': 'VOYAGE_API_KEY',
+  'voyage:voyage-4-large': 'VOYAGE_API_KEY',
+  'ollama:qwen3-embedding:8b': 'OLLAMA_BASE_URL',
 };
 
 // ─── Hermetic rerank stub ────────────────────────────────────────────
@@ -179,6 +217,7 @@ export interface MatrixCell {
   queries_total: number;
   queries_scored: number;
   query_errors: number;
+  per_query?: QueryEvidence[];
   degraded_queries: number;
   /** Queries where >=1 result carried a rerank_score (reranker verifiably ran). */
   rerank_scored_queries: number;
@@ -193,6 +232,12 @@ export interface MatrixCell {
   ingest_ms: number;
   embed_cost_per_mtok: number;
   est_corpus_cost_usd: number;
+  p95_query_ms?: number | null;
+  data_egress?: string;
+  /** Measured from the budget ledger (live runs): ingest spend, query-phase spend (query embeddings plus reranking) and that per 1,000 queries. */
+  ingest_cost_usd?: number | null;
+  query_cost_usd?: number | null;
+  cost_per_1000_queries_usd?: number | null;
   valid: boolean;
   invalid_reasons: string[];
 }
@@ -207,9 +252,8 @@ const DEGRADED_VECTOR_STAGES = new Set(['embed_unavailable', 'embed_timeout', 'v
 export interface RunMatrixCellOptions {
   k?: number;
   chunkFetch?: number;
-  /** Stub mode: suppress the zerank-2 sunset short-circuit via base_urls so
-   *  hermetic runs stay stable past the provider's shutdown date. */
-  stub?: boolean;
+  /** Cumulative ledger spend for this run, read before and after each phase. */
+  spentUsd?: () => number;
 }
 
 export async function runMatrixCell(
@@ -224,6 +268,7 @@ export async function runMatrixCell(
   const pinned = { ...PINNED_BASE, ...rerankAxisConfig(spec) };
   const expectRerank = spec.reranker !== null;
   const probeId = (q: SyntheticQuery): string => `${spec.name}:${q.id}`;
+  const perQuery: QueryEvidence[] = [];
   const pricePerMTok = PRICING[spec.embedder] ?? 0;
 
   const cell: MatrixCell = {
@@ -233,23 +278,23 @@ export async function runMatrixCell(
     pages_total: 0, pages_embedded: 0, chunks_total: 0, chunks_embedded: 0,
     embedding_column: null,
     queries_total: queries.length, queries_scored: 0, query_errors: 0,
+    per_query: perQuery,
     degraded_queries: 0, rerank_scored_queries: 0, rerank_failopen_queries: 0,
     mrr: null, recall_at_10: null, top1_hit_rate: null,
     mean_query_ms: null, p50_query_ms: null, ingest_ms: 0,
     embed_cost_per_mtok: pricePerMTok, est_corpus_cost_usd: 0,
+    data_egress: dataEgress(spec), ingest_cost_usd: null, query_cost_usd: null, cost_per_1000_queries_usd: null, p95_query_ms: null,
     valid: false, invalid_reasons: [],
   };
+  const spentAtStart = opts.spentUsd?.() ?? null;
+  let spentAfterIngest: number | null = null;
 
   configureGateway({
     embedding_model: spec.embedder,
     embedding_dimensions: spec.embed_dim,
     reranker_model: spec.reranker ?? undefined,
-    // Stub runs set a base-URL override for the reranker recipe: the rerank
-    // transport is stubbed (never fetches), and the override suppresses the
-    // post-sunset short-circuit so hermetic runs don't start failing on
-    // 2026-09-04. Live runs keep real sunset behavior (detected as fail-open).
-    ...(opts.stub ? { base_urls: { zeroentropyai: 'http://cat18b-stub.invalid' } } : {}),
     env: process.env as Record<string, string | undefined>,
+    ...(process.env.OLLAMA_BASE_URL ? { base_urls: { ollama: process.env.OLLAMA_BASE_URL } } : {}),
   });
 
   const engine: any = new PGLiteEngine();
@@ -271,7 +316,7 @@ export async function runMatrixCell(
       for (const p of pages) {
         totalChars += p.body.length;
         try {
-          await importFromContent(engine, p.slug, p.body, { noEmbed: false });
+          await importFromContentEmbedded(engine, p.slug, p.body, { noEmbed: false });
           cell.ingest_ok++;
         } catch (e: any) {
           cell.ingest_fail++;
@@ -283,6 +328,10 @@ export async function runMatrixCell(
       console.error = origErr;
     }
     cell.ingest_ms = Date.now() - tIngest;
+    if (spentAtStart !== null) {
+      spentAfterIngest = opts.spentUsd!();
+      cell.ingest_cost_usd = spentAfterIngest - spentAtStart;
+    }
     cell.est_corpus_cost_usd = (totalChars / 3.5 / 1_000_000) * pricePerMTok;
 
     const cov = await engine.executeRaw(
@@ -307,7 +356,7 @@ export async function runMatrixCell(
         (cell.first_ingest_error ? ` (first error: ${cell.first_ingest_error})` : ''),
       );
       for (const q of queries) {
-        acc.error(probeId(q), 'dependency', `cell ${spec.name}: ${cell.invalid_reasons[0]}`);
+        perQuery.push(recordQueryFailure(acc, spec.name, q, k, 'dependency', `cell ${spec.name}: ${cell.invalid_reasons[0]}`));
       }
       cell.query_errors = queries.length;
       return cell;
@@ -330,7 +379,7 @@ export async function runMatrixCell(
         });
       } catch (e: any) {
         cell.query_errors++;
-        acc.error(probeId(q), 'dependency', `cell ${spec.name} query ${q.id}: hybridSearch failed: ${e?.message ?? e}`);
+        perQuery.push(recordQueryFailure(acc, spec.name, q, k, 'dependency', `cell ${spec.name} query ${q.id}: hybridSearch failed: ${e?.message ?? e}`, null, Date.now() - t));
         continue;
       } finally {
         console.log = origLog;
@@ -341,7 +390,7 @@ export async function runMatrixCell(
 
       if (meta?.mode && meta.mode !== pinned['search.mode']) {
         cell.query_errors++;
-        acc.error(probeId(q), 'harness', `cell ${spec.name} query ${q.id}: resolved mode '${meta.mode}' != pinned '${pinned['search.mode']}'`);
+        perQuery.push(recordQueryFailure(acc, spec.name, q, k, 'harness', `cell ${spec.name} query ${q.id}: resolved mode '${meta.mode}' != pinned '${pinned['search.mode']}'`, results.map(r => r.slug), ms));
         cell.invalid_reasons.push(`mode pin failed on ${q.id}`);
         continue;
       }
@@ -354,15 +403,16 @@ export async function runMatrixCell(
       if (expectRerank && results.length > 0 && !rerankFired) {
         cell.rerank_failopen_queries++;
         cell.query_errors++;
-        acc.error(
-          probeId(q), 'dependency',
+        perQuery.push(recordQueryFailure(
+          acc, spec.name, q, k, 'dependency',
           `cell ${spec.name} query ${q.id}: reranker did not run (fail-open) — unreranked result under a '+rerank' label`,
-        );
+          results.map(r => r.slug), ms,
+        ));
         continue;
       }
       if (!expectRerank && rerankFired) {
         cell.query_errors++;
-        acc.error(probeId(q), 'harness', `cell ${spec.name} query ${q.id}: reranker fired despite search.reranker.enabled=false pin`);
+        perQuery.push(recordQueryFailure(acc, spec.name, q, k, 'harness', `cell ${spec.name} query ${q.id}: reranker fired despite search.reranker.enabled=false pin`, results.map(r => r.slug), ms));
         cell.invalid_reasons.push(`reranker pin failed on ${q.id}`);
         continue;
       }
@@ -372,20 +422,22 @@ export async function runMatrixCell(
       if (vectorDegraded) {
         cell.degraded_queries++;
         cell.query_errors++;
-        acc.error(
-          probeId(q), 'dependency',
+        perQuery.push(recordQueryFailure(
+          acc, spec.name, q, k, 'dependency',
           `cell ${spec.name} query ${q.id}: vector arm degraded (${stages.join(',') || 'vector_enabled=false'}) — keyword-only result under an embedder label`,
-        );
+          results.map(r => r.slug), ms,
+        ));
         continue;
       }
 
       const s = scoreQuery(results.map(r => r.slug), q.relevant_slugs, k);
       if (Number.isNaN(s.recall)) {
         cell.query_errors++;
-        acc.error(probeId(q), 'harness', `cell ${spec.name} query ${q.id}: empty relevant set`);
+        perQuery.push(recordQueryFailure(acc, spec.name, q, k, 'harness', `cell ${spec.name} query ${q.id}: empty relevant set`, results.map(r => r.slug), ms));
         continue;
       }
       acc.score(probeId(q), s.recall);
+      perQuery.push(queryEvidence(spec.name, q, k, s.page_ids, ms, s));
       cell.queries_scored++;
       recalls.push(s.recall);
       rrs.push(s.rr);
@@ -398,6 +450,11 @@ export async function runMatrixCell(
     cell.top1_hit_rate = top1s.length > 0 ? top1s.filter(Boolean).length / top1s.length : null;
     cell.mean_query_ms = mean(latencies);
     cell.p50_query_ms = latencies.length > 0 ? percentile(latencies, 50) : null;
+    cell.p95_query_ms = latencies.length > 0 ? percentile(latencies, 95) : null;
+    if (spentAfterIngest !== null) {
+      cell.query_cost_usd = opts.spentUsd!() - spentAfterIngest;
+      cell.cost_per_1000_queries_usd = queries.length > 0 ? cell.query_cost_usd / queries.length * 1000 : null;
+    }
     if (cell.query_errors > 0 && cell.invalid_reasons.length === 0) {
       cell.invalid_reasons.push(
         `${cell.query_errors} query error(s): ${cell.degraded_queries} degraded-to-keyword, ` +
@@ -428,6 +485,10 @@ export interface Cat18bOptions {
   reportsDir?: string;
   limitPages?: number;
   quiet?: boolean;
+  /** Ledger flags; a live run refuses without --budget-usd. */
+  budget?: BudgetOptions;
+  /** Preregistration attested before the first paid request. */
+  preregistration?: string;
 }
 
 export interface Cat18bRunResult {
@@ -438,9 +499,15 @@ export interface Cat18bRunResult {
 }
 
 export function optionsFromEnv(argv: string[] = process.argv.slice(2)): Cat18bOptions {
-  const filter = process.env.CAT18B_CELLS?.split(',').map(s => s.trim()).filter(Boolean);
+  const flag = (name: string) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
+  const filter = (flag('--cells') ?? process.env.CAT18B_CELLS)?.split(',').map(s => s.trim()).filter(Boolean);
+  const known = [...CELLS, ...LEGACY_CELLS];
+  const unknown = filter?.filter(name => !known.some(cell => cell.name === name));
+  if (unknown?.length) throw new Error(`unknown matrix cells: ${unknown.join(', ')}`);
   return {
-    cells: filter ? CELLS.filter(c => filter.includes(c.name)) : undefined,
+    cells: filter ? filter.map(name => known.find(c => c.name === name)!) : undefined,
+    budget: budgetOptionsFrom(argv),
+    preregistration: flag('--preregistration'),
     stub: argv.includes('--stub') || process.env.CAT18B_STUB === '1',
     allowSkip: argv.includes('--allow-skip') || process.env.BRAINBENCH_ALLOW_SKIP === '1',
     limitPages: process.env.CAT18B_LIMIT_PAGES ? parseInt(process.env.CAT18B_LIMIT_PAGES, 10) : undefined,
@@ -482,7 +549,6 @@ export async function runCat18b(options: Cat18bOptions = {}): Promise<Cat18bRunR
     for (const s of specs) {
       const embedKey = EMBEDDER_ENV_KEY[s.embedder];
       if (embedKey) needed.add(embedKey);
-      if (s.reranker?.startsWith('zeroentropyai:')) needed.add('ZEROENTROPY_API_KEY');
       if (s.reranker?.startsWith('voyage:')) needed.add('VOYAGE_API_KEY');
     }
     const missing = [...needed].filter(k => !process.env[k]);
@@ -503,12 +569,21 @@ export async function runCat18b(options: Cat18bOptions = {}): Promise<Cat18bRunR
       return { receipt, cells: [], exitCode: options.allowSkip ? 0 : 1, receiptFile };
     }
   } else {
-    for (const k of ['OPENAI_API_KEY', 'VOYAGE_API_KEY', 'ZEROENTROPY_API_KEY']) {
+    for (const k of ['OPENAI_API_KEY', 'VOYAGE_API_KEY']) {
       if (!process.env[k]) process.env[k] = 'dummy-stub';
     }
     __setEmbedTransportForTests(makeHashEmbedTransport(options.stubEmbedFailOn));
     __setRerankTransportForTests(makeOverlapRerankTransport(options.stubRerankRespondWith));
   }
+
+  let attestation: Attestation | null = null;
+  let paid: { run: BudgetRun; guard: { uninstall(): void } } | null = null;
+  if (!options.stub) {
+    if (options.preregistration) attestation = attestPreregistration(options.preregistration);
+    if (!options.budget) throw new Error('cat18b live run makes paid requests; pass --budget-ledger and --budget-usd');
+    paid = startPaidRun(CAT18B_CATEGORY, { ...options.budget, estimateUsd: estimateMatrixUsd(specs, totalChars, queries.length) });
+  }
+  const spentUsd = paid ? () => paid!.run.summary().actual_usd : undefined;
 
   const acc = new ProbeAccounting(expected);
   const cells: MatrixCell[] = [];
@@ -518,11 +593,11 @@ export async function runCat18b(options: Cat18bOptions = {}): Promise<Cat18bRunR
     for (const spec of specs) {
       log(`[cat18b] cell=${spec.name}...\n`);
       try {
-        const c = await runMatrixCell(spec, pages, queries, acc, { stub: options.stub });
+        const c = await runMatrixCell(spec, pages, queries, acc, { spentUsd });
         cells.push(c);
         log(`[cat18b]   ${spec.name.padEnd(22)} valid=${c.valid} MRR=${c.mrr?.toFixed(3) ?? 'n/a'} R@${K}=${c.recall_at_10 !== null ? (c.recall_at_10 * 100).toFixed(1) + '%' : 'n/a'} rerank_fired=${c.rerank_scored_queries}/${c.queries_total} errors=${c.query_errors}\n`);
       } catch (e: any) {
-        for (const q of queries) acc.error(`${spec.name}:${q.id}`, 'harness', `cell ${spec.name} crashed: ${e?.message ?? e}`);
+        const perQuery = queries.map(q => recordQueryFailure(acc, spec.name, q, K, 'harness', `cell ${spec.name} crashed: ${e?.message ?? e}`));
         cells.push({
           cell: spec.name, embedder: spec.embedder, embed_dim: spec.embed_dim, reranker: spec.reranker,
           pinned_config: { ...PINNED_BASE, ...rerankAxisConfig(spec) },
@@ -530,10 +605,11 @@ export async function runCat18b(options: Cat18bOptions = {}): Promise<Cat18bRunR
           pages_total: 0, pages_embedded: 0, chunks_total: 0, chunks_embedded: 0,
           embedding_column: null,
           queries_total: queries.length, queries_scored: 0, query_errors: queries.length,
+          per_query: perQuery,
           degraded_queries: 0, rerank_scored_queries: 0, rerank_failopen_queries: 0,
           mrr: null, recall_at_10: null, top1_hit_rate: null,
           mean_query_ms: null, p50_query_ms: null, ingest_ms: 0,
-          embed_cost_per_mtok: PRICING[spec.embedder] ?? 0, est_corpus_cost_usd: 0,
+          embed_cost_per_mtok: PRICING[spec.embedder] ?? 0, est_corpus_cost_usd: 0, data_egress: dataEgress(spec),
           valid: false, invalid_reasons: [`cell crashed: ${String(e?.message ?? e).slice(0, 300)}`],
         });
         log(`[cat18b]   ${spec.name}: CRASH ${e?.message ?? e}\n`);
@@ -544,7 +620,9 @@ export async function runCat18b(options: Cat18bOptions = {}): Promise<Cat18bRunR
       __setEmbedTransportForTests(null);
       __setRerankTransportForTests(null);
     }
+    paid?.guard.uninstall();
   }
+  const cost = paid ? receiptCost(paid.run.close()) : null;
 
   const summary = acc.summary();
   const validCells = cells.filter(c => c.valid);
@@ -621,6 +699,8 @@ export async function runCat18b(options: Cat18bOptions = {}): Promise<Cat18bRunR
     publishable,
     resolved_config: resolvedConfig,
     finished_at: new Date().toISOString(),
+    ...(attestation ? { preregistration_attestation: attestation } : {}),
+    ...(cost ? { cost } : {}),
     data: {
       cells,
       pairs,
@@ -678,7 +758,7 @@ if (import.meta.main) {
         finished_at: new Date().toISOString(),
       });
     } catch { /* receipt write failed too — exit code carries the failure */ }
-    process.stderr.write(`[cat18b] FATAL: ${e?.stack ?? e}\n`);
+    process.stderr.write(`[cat18b] FATAL: ${e?.message ?? e}\n${e?.stack ?? ''}\n`);
     process.exit(1);
   }
 }

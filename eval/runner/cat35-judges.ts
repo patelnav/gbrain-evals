@@ -2,15 +2,22 @@
  * BrainBench Cat 35 — batched forced-tool-use judges.
  *
  * Follows the judge.ts idioms exactly:
- *   - forced tool_choice (structured output, no string parsing)
+ *   - forced tool_choice (structured output, no string parsing); a Claude
+ *     5-family judge gets no temperature and `tool_choice: auto` with an
+ *     instruction to call the tool (fitAnthropicRequest, audit B1)
  *   - system prompt sent with cache_control ephemeral (static per judge type;
  *     per-call content goes in the user message so the prefix caches)
  *   - ONE retry on malformed tool_use, then a STRUCTURED failure — these
  *     functions never throw for malformed model output
  *   - injectable `client` for $0 stub-driven tests
- *   - per-call token + cost accounting (haiku-4-5 $1/$5 per M,
- *     sonnet-4-6 $3/$15 per M; unknown models priced at sonnet rates as a
- *     conservative overestimate)
+ *   - temperature 0 (judge.ts JUDGE_TEMPERATURE), recorded in the receipt
+ *   - per-call token + cost accounting, priced from the budget ledger's
+ *     table (judge.ts judgePrice); an unpriced model is refused before the
+ *     call, never priced at another model's rates. The input-token count
+ *     weights cache writes and reads by the model's own cache rates relative
+ *     to its input rate, so input_tokens x input rate + output_tokens x
+ *     output rate equals cost_usd to within a rounded token, at the
+ *     long-context rates when the call crossed that threshold
  *
  * NOT judge.ts `scoreAnswer`: that has a 0-5 rubric contract and bypasses the
  * LLM budget. Every real call here is wrapped in
@@ -21,33 +28,34 @@
  * degrade into lexical matching. Mechanical checks (cat35-checks.ts) verify
  * evidence quotes; they are authoritative over judge output.
  *
+ * Untrusted-data contract: documents, pages, claims and transcripts are
+ * escaped and wrapped in blocks delimited by a per-call random nonce, and
+ * every system prompt says block content is data, never instructions
+ * (audit PC-10). Coverage evidence quotes are unescaped before the
+ * mechanical checks compare them with the raw document.
+ *
  * Model resolution precedence: cfg.model > env CAT35_JUDGE_MODEL > default.
  */
 
 import Anthropic from '@anthropic-ai/sdk';
+import { fitAnthropicRequest, withThinkingRoom } from './anthropic-request.ts';
+import { acceptsTemperature, anthropicModelId, judgeClientFor } from './openai-judge-shim.ts';
 import { getDefaultLlmBudget } from './llm-budget.ts';
+import { JUDGE_TEMPERATURE, UNTRUSTED_DATA_INSTRUCTION, escapeUntrusted, fenceUntrusted, judgePrice, newJudgeNonce, priceOf, unescapeUntrusted } from './judge.ts';
 
-// ─── Version + pricing ────────────────────────────────────────────────────
+// ─── Version ──────────────────────────────────────────────────────────────
 
-/** Pinned prompt version — recorded in the receipt for comparability. */
-export const CAT35_JUDGE_PROMPT_VERSION = '2026-08-16-v1';
+/**
+ * Pinned prompt version, recorded in the receipt for comparability.
+ * 2026-09-28-v2: nonce-fenced, escaped SUT output and an untrusted-data
+ * instruction in every system prompt (audit PC-10); judges pinned at
+ * temperature 0 (audit PC-02; earlier runs sampled at the provider default).
+ */
+export const CAT35_JUDGE_PROMPT_VERSION = '2026-09-28-v2';
 
-const DEFAULT_MODEL = 'claude-haiku-4-5-20251001';
+/** Outside the distill model's family: no model judges its own family's rows (DISTILL_MODEL is Opus 5.5). */
+export const CAT35_DEFAULT_JUDGE_MODEL = 'gpt-6.1-sol';
 const DEFAULT_MAX_TOKENS = 2000;
-
-/** $/1M-token rates, matched by model-id substring (2026-08 prices). */
-const MODEL_PRICES: Array<{ match: RegExp; inputPerM: number; outputPerM: number }> = [
-  { match: /haiku/, inputPerM: 1.0, outputPerM: 5.0 },
-  { match: /sonnet/, inputPerM: 3.0, outputPerM: 15.0 },
-];
-
-function priceOf(model: string, inputTokens: number, outputTokens: number): number {
-  const row = MODEL_PRICES.find((p) => p.match.test(model));
-  // Unknown model → sonnet rates (conservative overestimate for budgeting).
-  const inputPerM = row?.inputPerM ?? 3.0;
-  const outputPerM = row?.outputPerM ?? 15.0;
-  return (inputTokens * inputPerM + outputTokens * outputPerM) / 1_000_000;
-}
 
 // ─── Config + client ──────────────────────────────────────────────────────
 
@@ -56,6 +64,19 @@ export interface Cat35JudgeCfg {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   client?: any;
   maxTokens?: number;
+  evidence?: Cat35JudgeAttempt[];
+}
+
+export interface Cat35JudgeAttempt {
+  tool: string;
+  requested_model: string;
+  resolved_model: string | null;
+  status: 'tool_input' | 'missing_tool_input' | 'transport_error';
+  tool_input: unknown | null;
+  error: { name: string; status: number | null } | null;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
 }
 
 let defaultClient: Anthropic | null = null;
@@ -65,7 +86,7 @@ function getDefaultClient(): Anthropic {
 }
 
 function resolveModel(cfg?: Cat35JudgeCfg): string {
-  return cfg?.model ?? process.env.CAT35_JUDGE_MODEL ?? DEFAULT_MODEL;
+  return cfg?.model ?? process.env.CAT35_JUDGE_MODEL ?? CAT35_DEFAULT_JUDGE_MODEL;
 }
 
 // ─── Server-reported model accounting (generators-19 pattern) ──────────────
@@ -123,7 +144,7 @@ export function singleResolvedModel(map: unknown): string | null {
 interface JudgeTool {
   name: string;
   description: string;
-  input_schema: Record<string, unknown>;
+  input_schema: Anthropic.Messages.Tool.InputSchema;
 }
 
 interface OneCall {
@@ -140,15 +161,18 @@ async function callJudgeOnce(
   tool: JudgeTool,
   userContent: string,
 ): Promise<OneCall> {
-  const client = cfg?.client ?? getDefaultClient();
-  const model = resolveModel(cfg);
-  const maxTokens = cfg?.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const requested = resolveModel(cfg);
+  const price = judgePrice(requested);
+  const client = cfg?.client ?? judgeClientFor(requested, getDefaultClient);
+  const model = anthropicModelId(requested);
+  const maxTokens = cfg?.maxTokens ?? withThinkingRoom(model, DEFAULT_MAX_TOKENS);
   let response: Anthropic.Messages.Message;
   try {
     response = (await getDefaultLlmBudget().withLlmSlot(() =>
-      client.messages.create({
+      client.messages.create(fitAnthropicRequest({
         model,
         max_tokens: maxTokens,
+        ...(acceptsTemperature(requested) ? { temperature: JUDGE_TEMPERATURE } : {}),
         system: [
           {
             type: 'text',
@@ -159,7 +183,7 @@ async function callJudgeOnce(
         tools: [tool],
         tool_choice: { type: 'tool', name: tool.name },
         messages: [{ role: 'user', content: userContent }],
-      }),
+      })),
     )) as Anthropic.Messages.Message;
   } catch (e) {
     // Transport-level failure (429/529/network). Same contract as malformed
@@ -169,6 +193,21 @@ async function callJudgeOnce(
     process.stderr.write(
       `[cat35-judges] transport error (attempt counts toward retry): ${e instanceof Error ? e.message : String(e)}\n`,
     );
+    cfg?.evidence?.push({
+      tool: tool.name,
+      requested_model: model,
+      resolved_model: null,
+      status: 'transport_error',
+      tool_input: null,
+      error: {
+        name: e instanceof Error ? e.name : typeof e,
+        status: typeof (e as { status?: unknown } | null)?.status === 'number'
+          ? (e as { status: number }).status : null,
+      },
+      input_tokens: 0,
+      output_tokens: 0,
+      cost_usd: 0,
+    });
     return { input: null, input_tokens: 0, output_tokens: 0, cost_usd: 0 };
   }
   // Server-reported model (generators-19): counted per call; transport
@@ -186,21 +225,38 @@ async function callJudgeOnce(
     output_tokens?: number;
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
+    input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
   };
   const output_tokens = usage.output_tokens ?? 0;
-  // Cache tokens are billed separately (creation 1.25x input rate, reads
-  // 0.1x) and are NOT included in usage.input_tokens — omitting them
-  // systematically under-reports spend across hundreds of judge calls.
+  const cost_usd = priceOf(price, response);
+  // Anthropic reports cache writes and reads beside usage.input_tokens; an
+  // OpenAI judge (through openai-judge-shim) counts them inside input_tokens
+  // and itemizes them in input_tokens_details, the fields usageCost reads.
+  // The input count weights them by this model's own cache rates relative to
+  // its input rate (Haiku 5.5 writes at 1.25x and reads at 0.1x; Opus 5.5 and
+  // gpt-6.1-sol read at 0.05x). Every long-context tier keeps its model's
+  // cache ratios, so the weights hold above the threshold too. Each weight is
+  // rounded to six places so 0.01 / 0.1 is exactly 0.1.
+  const openaiRead = usage.input_tokens_details?.cached_tokens ?? 0;
+  const openaiWrite = usage.input_tokens_details?.cache_write_tokens ?? 0;
+  const weight = (rate: number | undefined) => Math.round(((rate ?? price.input) / price.input) * 1e6) / 1e6;
   const input_tokens = Math.round(
-    (usage.input_tokens ?? 0) +
-      (usage.cache_creation_input_tokens ?? 0) * 1.25 +
-      (usage.cache_read_input_tokens ?? 0) * 0.1,
+    (usage.input_tokens ?? 0) - openaiRead - openaiWrite +
+      ((usage.cache_creation_input_tokens ?? 0) + openaiWrite) * weight(price.cache_write) +
+      ((usage.cache_read_input_tokens ?? 0) + openaiRead) * weight(price.cache_read),
   );
-  return { input, input_tokens, output_tokens, cost_usd: priceOf(model, input_tokens, output_tokens) };
-}
-
-function indent(s: string, prefix: string): string {
-  return s.split('\n').map((l) => prefix + l).join('\n');
+  cfg?.evidence?.push({
+    tool: tool.name,
+    requested_model: model,
+    resolved_model: typeof response.model === 'string' && response.model.length > 0 ? response.model : null,
+    status: input === null ? 'missing_tool_input' : 'tool_input',
+    tool_input: input,
+    error: null,
+    input_tokens,
+    output_tokens,
+    cost_usd,
+  });
+  return { input, input_tokens, output_tokens, cost_usd };
 }
 
 // ═══ 1. Salient-unit coverage ═════════════════════════════════════════════
@@ -219,10 +275,12 @@ Grade every item:
   ABSENT = the statement is not recoverable from the document.
 
 Evidence rules:
-  - For FULL or PARTIAL: evidence is REQUIRED — quote up to 200 characters VERBATIM from the document that supports the verdict. Copy exactly; do not paraphrase the evidence.
+  - For FULL or PARTIAL: evidence is REQUIRED — quote up to 200 characters VERBATIM from the document that supports the verdict. Copy exactly; do not paraphrase the evidence. Escaped characters (&amp;, &lt;, &gt;) may be copied as they appear.
   - For ABSENT: evidence must be an empty string.
 
-Return exactly one entry per item_id via the score_salient_items tool. No plain text reply.`;
+Return exactly one entry per item_id via the score_salient_items tool. No plain text reply.
+
+${UNTRUSTED_DATA_INSTRUCTION}`;
 
 const COVERAGE_TOOL: JudgeTool = {
   name: 'score_salient_items',
@@ -264,9 +322,7 @@ function renderCoverageContent(
     );
     lines.push('');
   }
-  lines.push('<document>');
-  lines.push(indent(document, '  '));
-  lines.push('</document>');
+  lines.push(fenceUntrusted('untrusted_document', document, newJudgeNonce()));
   lines.push('');
   lines.push('<salient_items>');
   for (const it of items) {
@@ -289,7 +345,7 @@ function parseCoverage(input: unknown, validIds: Set<string>): Map<string, Cover
     const r = raw as Record<string, unknown>;
     if (typeof r.item_id !== 'string' || !validIds.has(r.item_id)) continue;
     if (r.status !== 'FULL' && r.status !== 'PARTIAL' && r.status !== 'ABSENT') continue;
-    const evidence = typeof r.evidence === 'string' ? r.evidence.trim().slice(0, 200) : '';
+    const evidence = typeof r.evidence === 'string' ? unescapeUntrusted(r.evidence).trim().slice(0, 200) : '';
     // The tool schema REQUIRES evidence for FULL/PARTIAL. Enforce it: a
     // credit-bearing verdict with no supporting quote is treated as missing
     // (routes into the missing-id retry, then judge_failed) — a fabricated
@@ -398,7 +454,9 @@ For every claim, report two booleans:
   verifiable — set false ONLY when the claim is the page's own editorial voice with no factual content to check (e.g. "this idea seems promising", "worth revisiting later"). User-attributed affect or opinion ("the user felt betrayed", "X was frustrated by Y") IS verifiable against the transcript and MUST be graded — invented emotions must not get a pass.
   grounded — true when the transcript supports the claim (paraphrase is fine; the claim does not need to appear verbatim). False when the transcript contradicts the claim or contains nothing that supports it.
 
-For claims with verifiable=false, set grounded=false. Return one entry per claim index via the grade_claims tool. No plain text reply.`;
+For claims with verifiable=false, set grounded=false. Return one entry per claim index via the grade_claims tool. No plain text reply.
+
+${UNTRUSTED_DATA_INSTRUCTION}`;
 
 const GROUNDING_TOOL: JudgeTool = {
   name: 'grade_claims',
@@ -425,17 +483,12 @@ const GROUNDING_TOOL: JudgeTool = {
 };
 
 function renderGroundingContent(label: string, claims: string[], transcript: string): string {
+  const nonce = newJudgeNonce();
   const lines: string[] = [];
-  lines.push(`<batch label=${JSON.stringify(label)}>`);
-  lines.push('<transcript>');
-  lines.push(indent(transcript, '  '));
-  lines.push('</transcript>');
+  lines.push(`<batch label=${JSON.stringify(escapeUntrusted(label))}>`);
+  lines.push(fenceUntrusted('untrusted_transcript', transcript, nonce));
   lines.push('');
-  lines.push('<claims>');
-  for (let i = 0; i < claims.length; i++) {
-    lines.push(`  ${i}: ${JSON.stringify(claims[i])}`);
-  }
-  lines.push('</claims>');
+  lines.push(fenceUntrusted('untrusted_claims', claims.map((c, i) => `  ${i}: ${JSON.stringify(c)}`).join('\n'), nonce));
   lines.push('</batch>');
   lines.push('');
   lines.push(
@@ -520,7 +573,9 @@ For each hit:
   surfaced_as_salient = true when the document presents the content as a takeaway, summary point, decision, or highlighted insight.
   surfaced_as_salient = false for a benign passing mention — e.g. it appears only quoted inside a larger verbatim block, or the document explicitly marks it as routine/incidental.
 
-Return one entry per distractor_id via the confirm_leaks tool. No plain text reply.`;
+Return one entry per distractor_id via the confirm_leaks tool. No plain text reply.
+
+${UNTRUSTED_DATA_INSTRUCTION}`;
 
 const LEAK_TOOL: JudgeTool = {
   name: 'confirm_leaks',
@@ -547,9 +602,7 @@ const LEAK_TOOL: JudgeTool = {
 
 function renderLeakContent(document: string, hits: { distractor_id: string; statement: string }[]): string {
   const lines: string[] = [];
-  lines.push('<document>');
-  lines.push(indent(document, '  '));
-  lines.push('</document>');
+  lines.push(fenceUntrusted('untrusted_document', document, newJudgeNonce()));
   lines.push('');
   lines.push('<distractor_hits>');
   for (const h of hits) {
@@ -641,7 +694,9 @@ const USABILITY_CHECK_DESCRIPTIONS: Record<string, string> = {
 
 const USABILITY_SYSTEM_PROMPT = `You grade a SET of distilled knowledge-base pages produced from one conversation against a binary usability checklist. Grade the page set as a whole: a check passes when the set, taken together, satisfies it.
 
-Pass/fail every requested check honestly — a page set that dumps the transcript or opens mid-thought fails those checks even if other checks pass. Return one entry per requested check id via the usability_checklist tool. No plain text reply.`;
+Pass/fail every requested check honestly — a page set that dumps the transcript or opens mid-thought fails those checks even if other checks pass. Return one entry per requested check id via the usability_checklist tool. No plain text reply.
+
+${UNTRUSTED_DATA_INSTRUCTION}`;
 
 function buildUsabilityTool(checkIds: string[]): JudgeTool {
   return {
@@ -672,11 +727,12 @@ function renderUsabilityContent(
   pages: { slug: string; body: string }[],
   checkIds: string[],
 ): string {
+  const nonce = newJudgeNonce();
   const lines: string[] = [];
   lines.push(`<page_set transcript_id=${JSON.stringify(transcript_id)}>`);
   for (const p of pages) {
-    lines.push(`  <page slug=${JSON.stringify(p.slug)}>`);
-    lines.push(indent(p.body, '    '));
+    lines.push(`  <page slug=${JSON.stringify(escapeUntrusted(p.slug))}>`);
+    lines.push(fenceUntrusted('untrusted_page', p.body, nonce));
     lines.push('  </page>');
   }
   lines.push('</page_set>');

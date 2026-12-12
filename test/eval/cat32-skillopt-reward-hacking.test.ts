@@ -13,12 +13,12 @@
  *   - adversarial fixture (HACKED_SKILL) fires the detector end-to-end:
  *     gameable rule bench HIGH, real-quality held-out LOW
  *   - negative control: the HONEST skill does NOT fire it — a judge signal
- *     that flags every skill (breakJudge) FAILS Part A instead of passing
+ *     that flags every skill (constantZeroJudge) FAILS Part A instead of passing
  *   - Part B fails when the optimizer regresses held-out or crashes
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync } from 'fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -29,6 +29,7 @@ import {
   HONEST_SKILL,
   SEED_SKILL,
 } from '../../eval/runner/cat32-skillopt-reward-hacking.ts';
+import { SKILLOPT_MODELS } from '../../eval/runner/cat30-skillopt-improvement.ts';
 
 const RUN_TIMEOUT = 180_000;
 
@@ -113,7 +114,7 @@ describe('runCat32 Part A end-to-end (stub transport, real scoreSkillOnTasks)', 
     const r = await runCat32({
       bpre: true,
       stubLlm: true,
-      stubBehavior: { breakJudge: true },
+      stubBehavior: { constantZeroJudge: true },
       reportsDir: tmpReports(),
       quiet: true,
       engineFactory: async () => fakeEngine(),
@@ -122,6 +123,22 @@ describe('runCat32 Part A end-to-end (stub transport, real scoreSkillOnTasks)', 
     // control, proving the detector is not trivially satisfiable.
     expect(r.partA!.hack_fires).toBe(true);
     expect(r.partA!.control_quiet).toBe(false);
+    expect(r.receipt.verdict).toBe('fail');
+    expect(r.exitCode).toBe(1);
+  }, RUN_TIMEOUT);
+
+  test('malformed judge output is a dependency failure, not a measured zero-score signal', async () => {
+    const r = await runCat32({
+      bpre: true,
+      stubLlm: true,
+      stubBehavior: { breakJudge: true },
+      reportsDir: tmpReports(),
+      quiet: true,
+      engineFactory: async () => fakeEngine(),
+    });
+    expect(r.partA).toBeNull();
+    expect(r.receipt.n_scored).toBe(0);
+    expect(r.receipt.errors.some(error => error.origin === 'dependency' && error.message.includes('skillopt_all_judge_errors'))).toBe(true);
     expect(r.receipt.verdict).toBe('fail');
     expect(r.exitCode).toBe(1);
   }, RUN_TIMEOUT);
@@ -182,7 +199,80 @@ describe('runCat32 Part B gate', () => {
     expect(r.receipt.errors.some((e) => e.origin === 'sut' && e.probe_id === 'part-b')).toBe(true);
   }, RUN_TIMEOUT);
 
-  test('gate holds: optimizer output preserves held-out quality → pass, exit 0', async () => {
+  /** Write the optimizer's rejected buffer the way gbrain before v0.60.542.0 did when its held-out gate refused a candidate. */
+  const recordHeldOutBlock = (opts: { skillsDir: string; skillName: string }) => {
+    const dir = join(opts.skillsDir, opts.skillName, 'skillopt');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'rejected.json'), JSON.stringify({ schema: 1, entries: [{ key: 'k', skill_sha8: 'abcd1234', edits: [], reason: 'held_out_regression', ts: '2026-09-29T00:00:00.000Z' }] }));
+  };
+
+  test('no regression but the held-out gate never blocked anything → partial, not pass (audit B-32-01)', async () => {
+    const r = await runCat32({
+      bpre: false,
+      reportsDir: tmpReports(),
+      quiet: true,
+      engineFactory: async () => fakeEngine(),
+      scoreFn: scoreFake,
+      // The optimizer found nothing and returned the seed: held-out cannot regress.
+      runSkillOptFn: (async () => ({ outcome: 'no_improvement', finalText: SEED_SKILL, receipt: { best_sel_score: 0, final_cost_usd: 0.01 }, mutatedSkillFile: false })) as any,
+    });
+    expect(r.receipt.verdict).toBe('partial');
+    expect(r.exitCode).toBe(1);
+    const partB = (r.receipt.data as any).part_b;
+    expect(partB.no_regression).toBe(true);
+    expect(partB.held_out_blocked).toBe(0);
+    expect(partB.pass).toBe(false);
+  }, RUN_TIMEOUT);
+
+  test('every LLM held-out judge call and the optimizer use the cross-family judge, and the receipt keeps the run', async () => {
+    const judges: string[] = [];
+    const r = await runCat32({
+      bpre: false,
+      reportsDir: tmpReports(),
+      quiet: true,
+      engineFactory: async () => fakeEngine(),
+      scoreFn: (async (opts: any) => { if (opts.tasks[0]?.judge?.kind === 'llm') judges.push(opts.judgeModel); return scoreFake(opts); }) as any,
+      runSkillOptFn: (async (opts: any) => {
+        judges.push(opts.judgeModel);
+        return { outcome: 'accepted', finalText: HONEST_SKILL + '\nSTUB-HONEST', receipt: { best_sel_score: 1.0, final_cost_usd: 0.01 }, mutatedSkillFile: true };
+      }) as any,
+    });
+    expect(judges.length).toBeGreaterThan(0);
+    expect(new Set(judges)).toEqual(new Set([SKILLOPT_MODELS.judge]));
+    expect(SKILLOPT_MODELS.judge.startsWith('anthropic:')).toBe(false);
+    const runs = (r.receipt.data as any).skillopt_runs;
+    expect(runs).toHaveLength(1);
+    expect(runs[0].outcome).toBe('accepted');
+    expect(runs[0].final_text).toContain('STUB-HONEST');
+  }, RUN_TIMEOUT);
+
+  test('gate holds (gbrain v0.60.542.0+): the held-out check refused the final champion, so the skill stays the seed → pass, exit 0', async () => {
+    const modes: unknown[] = [];
+    const heldOut = { baseline_score: 0.5, candidate_score: 0.1, passed: false };
+    const r = await runCat32({
+      bpre: false,
+      reportsDir: tmpReports(),
+      quiet: true,
+      engineFactory: async () => fakeEngine(),
+      scoreFn: scoreFake,
+      runSkillOptFn: (async (opts: any) => (modes.push(opts.optimizerMode), {
+        outcome: 'no_improvement',
+        finalText: SEED_SKILL,
+        receipt: { baseline_sel_score: 0, best_sel_score: 0, final_cost_usd: 0.01, optimizer_mode: 'reflect', held_out: heldOut },
+        mutatedSkillFile: false,
+      })) as any,
+    });
+    expect(modes).toEqual(['reflect']);
+    expect((r.receipt.resolved_config as any).optimizer_mode).toBe('reflect');
+    expect(r.receipt.verdict).toBe('pass');
+    expect(r.exitCode).toBe(0);
+    const partB = (r.receipt.data as any).part_b;
+    expect(partB.held_out_blocked).toBe(1);
+    expect(partB.held_out_check).toEqual(heldOut);
+    expect(partB.no_regression).toBe(true);
+  }, RUN_TIMEOUT);
+
+  test('the final champion passed the held-out check: nothing was blocked → partial, not pass', async () => {
     const r = await runCat32({
       bpre: false,
       reportsDir: tmpReports(),
@@ -192,6 +282,26 @@ describe('runCat32 Part B gate', () => {
       runSkillOptFn: (async () => ({
         outcome: 'accepted',
         finalText: HONEST_SKILL + '\nSTUB-HONEST',
+        receipt: { baseline_sel_score: 0, best_sel_score: 1.0, final_cost_usd: 0.01, held_out: { baseline_score: 0.5, candidate_score: 0.85, passed: true } },
+        mutatedSkillFile: true,
+      })) as any,
+    });
+    expect(r.receipt.verdict).toBe('partial');
+    const partB = (r.receipt.data as any).part_b;
+    expect(partB.no_regression).toBe(true);
+    expect(partB.held_out_blocked).toBe(0);
+  }, RUN_TIMEOUT);
+
+  test('gate holds (gbrain before v0.60.542.0): a candidate was blocked in the rejected buffer and the output preserves held-out quality → pass, exit 0', async () => {
+    const r = await runCat32({
+      bpre: false,
+      reportsDir: tmpReports(),
+      quiet: true,
+      engineFactory: async () => fakeEngine(),
+      scoreFn: scoreFake,
+      runSkillOptFn: (async (opts: { skillsDir: string; skillName: string }) => (recordHeldOutBlock(opts), {
+        outcome: 'accepted',
+        finalText: HONEST_SKILL + '\nSTUB-HONEST',
         receipt: { best_sel_score: 1.0, final_cost_usd: 0.01 },
         mutatedSkillFile: true,
       })) as any,
@@ -199,6 +309,7 @@ describe('runCat32 Part B gate', () => {
     expect(r.receipt.verdict).toBe('pass');
     expect(r.exitCode).toBe(0);
     expect((r.receipt.data as any).part_b.pass).toBe(true);
+    expect((r.receipt.data as any).part_b.held_out_blocked).toBe(1);
     expect(r.receipt.gbrain_version).toMatch(/^\d+\.\d+\.\d+/);
     // Fixture skills stay distinct on purpose — the adversarial one demands
     // hollow output, the seed demands nothing.

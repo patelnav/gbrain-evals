@@ -3,7 +3,7 @@
  * fixed-corpus benchmark). Keyed by (model, input_type, sha256(text)) so:
  *
  *   - The cache is correct: different content → different embedding → cache miss.
- *   - The cache is side-aware: asymmetric providers (zembed-1, Voyage v3+)
+ *   - The cache is side-aware: asymmetric providers (Voyage v3+)
  *     return DIFFERENT vectors for the same text depending on whether it is
  *     embedded as a query or as a document. gbrain threads that discriminator
  *     through `providerOptions.openaiCompatible.input_type` (see gateway.ts
@@ -62,6 +62,9 @@ export class EmbeddingCache {
   constructor(path: string, model: string) {
     mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path);
+    // busy_timeout first: switching to WAL (or recovering a WAL after a crash) needs a lock that another process
+    // opening the same cache can hold for a moment.
+    this.db.exec('PRAGMA busy_timeout = 10000');
     this.db.exec('PRAGMA journal_mode = WAL');
     // Concurrent workers (longmemeval-batch.sh runs 3+ workers in parallel)
     // share this cache file. WAL handles the readers-vs-writer case, but the

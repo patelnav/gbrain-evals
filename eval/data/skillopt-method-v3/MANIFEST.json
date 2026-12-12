@@ -1,0 +1,152 @@
+{
+  "dataset": "skillopt-method-v3",
+  "hash_scheme": "sha256 of each file's bytes; data_sha256 is sha256 over \"<sha256>  <path>\\n\" lines in path order; the dataset hash is sha256 of this file",
+  "files": [
+    {
+      "path": "query/contract.md",
+      "sha256": "4d30d56c596c2dcd33008f52381f0d1d82e71842b07ae817469fda96b54d5c8a",
+      "bytes": 726
+    },
+    {
+      "path": "query/criteria.md",
+      "sha256": "f4479de11f94303fa45c79a56d09c929f9323241a6a8ac9c5d2cf9803e6b7217",
+      "bytes": 1562
+    },
+    {
+      "path": "query/gate.jsonl",
+      "sha256": "3d9bd7d4a3976e8c5301192d847d6101d6bb3ccfb4c36788e623b1b0b5f784a0",
+      "bytes": 219173
+    },
+    {
+      "path": "query/generation-report.json",
+      "sha256": "24ef157c5876aa941fb0dda2ae01926e758f96c32b6172b59671be4fb8ccb02d",
+      "bytes": 2985
+    },
+    {
+      "path": "query/sel.jsonl",
+      "sha256": "f91b737ce16d4461dcea1b76ff182025c91c9ae73620a1bf0daa2bd609fd2cbb",
+      "bytes": 152649
+    },
+    {
+      "path": "query/test.jsonl",
+      "sha256": "84d4fb18e9372ec0aa1644c3bb51a480097c77ddd954abc6acda02500ad101ae",
+      "bytes": 567522
+    },
+    {
+      "path": "query/train.jsonl",
+      "sha256": "8d5041b68165a2d56e32fb11cbd2138db24518e4d87bc8fc11aba3a7d4d5f647",
+      "bytes": 149453
+    },
+    {
+      "path": "briefing/contract.md",
+      "sha256": "dbffa5c4112da9c686621fc8fd90805e629caff9d4bde94c64c9a22e472bef27",
+      "bytes": 544
+    },
+    {
+      "path": "briefing/criteria.md",
+      "sha256": "456532f2be637f2aaffe1a188accb29f27dfc863106157db9f982e9589eb1c7b",
+      "bytes": 1056
+    },
+    {
+      "path": "briefing/gate.jsonl",
+      "sha256": "6802758dc6a3931dde00e709187d28daba61d50ab1883a5c8fa6687bd9d55828",
+      "bytes": 974646
+    },
+    {
+      "path": "briefing/generation-report.json",
+      "sha256": "2752506e4d03405db8410397067d2c8de380b3548ed99fe3f81e2c311106724a",
+      "bytes": 3769
+    },
+    {
+      "path": "briefing/sel.jsonl",
+      "sha256": "848eba3bef329e59d95bd1d9febc3feb8888d1d8af83d06f1a9768e0fe14296a",
+      "bytes": 528826
+    },
+    {
+      "path": "briefing/test.jsonl",
+      "sha256": "e6ad2fdba516cbccd9e1b957ab9a8e21d99811ae4835d258326e07e125face10",
+      "bytes": 2391310
+    },
+    {
+      "path": "briefing/train.jsonl",
+      "sha256": "f238ed84c99c2e343e50e68a3968e8709aa02aecab6fc441a05b5199c29391d6",
+      "bytes": 547354
+    },
+    {
+      "path": "fact-check/contract.md",
+      "sha256": "c9b2cbebdd9fbd3d267d3f95c5aa8e6e03da5024c40df58f39bfae9b609e99bf",
+      "bytes": 477
+    },
+    {
+      "path": "fact-check/criteria.md",
+      "sha256": "1c335f84aa1f7f886aa82807e3b6400ee9a87d834685d45d01525dc3045880c6",
+      "bytes": 1270
+    },
+    {
+      "path": "fact-check/gate.jsonl",
+      "sha256": "ad4a90dd3a952a4411cc557b449dec5e2024fe97278b93a7d404a43e68f625ac",
+      "bytes": 707146
+    },
+    {
+      "path": "fact-check/generation-report.json",
+      "sha256": "f0947cc467e86a43f726061d4e05525c0ca3b682d3f7323a15c09ca31fae281e",
+      "bytes": 3011
+    },
+    {
+      "path": "fact-check/sel.jsonl",
+      "sha256": "9bf6b912479d469956552159b8a45597dd17676be767a8c7d520817b12112a90",
+      "bytes": 580847
+    },
+    {
+      "path": "fact-check/test.jsonl",
+      "sha256": "a7a45c175d494c86a13c0625b79f54efb4f1151544047fc644e5cf076ce55c0b",
+      "bytes": 1770433
+    },
+    {
+      "path": "fact-check/train.jsonl",
+      "sha256": "dddc8656814cc7b122e46ced3e70c3719398a528b32ec67820d68e8a153e31c6",
+      "bytes": 579810
+    },
+    {
+      "path": "seeds/briefing/SKILL.md",
+      "sha256": "551c2f308c27b8a0823e2dfbbcdf7e8ace78ff6498afaa3ac21da852c7cf0d16",
+      "bytes": 9304
+    },
+    {
+      "path": "seeds/fact-check/SKILL.md",
+      "sha256": "49f0d356eee44541eddbc9cd501dc36707d417d84ca10446c0d315321f259674",
+      "bytes": 21084
+    },
+    {
+      "path": "seeds/query/SKILL.md",
+      "sha256": "afe2a88394bb78bb651ebd5434415dfa1a96cbc3c52848e134be16b3e8d36f08",
+      "bytes": 11610
+    },
+    {
+      "path": "world/pages.jsonl",
+      "sha256": "e7298e1436616c2cee35420fb7cb0b9f9383ef6b3e34a0a68c88a6e3bfbc4c21",
+      "bytes": 1759931
+    }
+  ],
+  "counts": {
+    "query": {
+      "train": 24,
+      "sel": 24,
+      "gate": 36,
+      "test": 96
+    },
+    "briefing": {
+      "train": 24,
+      "sel": 24,
+      "gate": 36,
+      "test": 96
+    },
+    "fact-check": {
+      "train": 24,
+      "sel": 24,
+      "gate": 36,
+      "test": 96
+    }
+  },
+  "data_sha256": "ecd2d5cb1d1d5d23cc997c9babefe616400075436af6c384c8f68a745b0f95ac"
+}

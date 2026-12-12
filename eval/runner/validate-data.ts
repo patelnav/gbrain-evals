@@ -11,12 +11,18 @@
  *   1. synthetic-v1: manifest page count == .md files on disk; every
  *      [[wikilink]] target resolves to an existing page.
  *   2. amara-life-v1: every corpus-manifest item's path exists and its
- *      content_sha256 matches the bytes on disk; item slugs unique.
+ *      content_sha256 matches its content under the generator's hash scheme
+ *      (per record for container files, per file otherwise); item slugs
+ *      unique; every container record has a manifest item. Mismatches fail.
  *   3. qrels: first_relevant_slug ∈ relevant_slugs; query_ids unique.
  *   4. baselines ndjson: every line parses; metadata row_count matches
  *      data rows; no capture row with zero retrieved slugs.
- *   5. gold/*.json: parse; files that are single-`_example` stubs are
- *      reported as warnings (tracked in TODOS.md), not failures.
+ *   5. gold/*.json: parse; a single-`_example` stub fails (every gold file is
+ *      generated since 0.10.1).
+ *   6. messy-company-v1: every data file matches its sha256 in MANIFEST.json
+ *      and no data file is missing from it (the dataset is frozen).
+ *   7. skillopt-method-v1 and -v2: the same for the SkillOpt method task sets,
+ *      criteria texts and seed skills (eval/generators/skillopt-method/gen.ts).
  *
  * Usage: bun eval/runner/validate-data.ts [--quiet]
  */
@@ -24,6 +30,18 @@
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'fs';
 import { join, relative } from 'path';
+import { canonicalJson, renderCalendarIcs } from '../generators/amara-life-gen.ts';
+import { buildSkeleton } from '../generators/amara-life.ts';
+import { checkManifest } from '../generators/messy-company/manifest.ts';
+import { checkManifest as checkSkilloptMethodManifest } from '../generators/skillopt-method/gen.ts';
+import { DEFAULT_DATASET_PATH as NEGATION_PAIRS_DATASET_PATH, DatasetValidationError, loadNegationPairsDataset } from '../benchmarks/negation-pairs/loader.ts';
+import { DEFAULT_DATASET_PATH as IDF_VETO_DATASET_PATH, IdfVetoDatasetValidationError, loadIdfVetoDataset } from '../benchmarks/idf-veto-dedup/loader.ts';
+import { DEFAULT_DATASET_PATH as SESSION_START_DATASET_PATH, SessionStartDatasetValidationError, loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
+import { DEFAULT_DATASET_PATH as FIXED_CARD_DATASET_PATH, FixedCardDatasetValidationError, loadFixedCardDataset } from '../benchmarks/fixed-card-synthesize/loader.ts';
+import { DEFAULT_FIXTURE_DIR as HARNESS_LOADING_FIXTURE_DIR, FixtureValidationError as HarnessLoadingFixtureValidationError, loadFixture as loadHarnessLoadingFixture } from './harness-loading-registry.ts';
+import { STAGE0B_FIXTURE_DIR as HARNESS_LOADING_V2_FIXTURE_DIR } from './harness-loading-v2.ts';
+
+const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 const REPO_ROOT = join(import.meta.dir, '../..');
 
@@ -86,9 +104,34 @@ export function checkAmaraLife(corpusDir = join(REPO_ROOT, 'eval/data/amara-life
   };
   const items = manifest.items ?? [];
   const seenSlugs = new Set<string>();
-  // Multiple items may share one container file (calendar.ics holds every
-  // cal/ event) — hash each distinct file once.
-  const hashed = new Map<string, string>();
+  // Container files hold many items, so an item hash covers its own record,
+  // never the whole file (the scheme amara-life-gen.ts writes):
+  //   *.jsonl       sha256(canonicalJson(parsed line)), matched by the line's slug
+  //   calendar.ics  sha256(canonicalJson(skeleton event)); the file itself must
+  //                 equal the rendering of the rebuilt skeleton calendar
+  //   anything else sha256(file bytes)
+  const recordHashes = new Map<string, Map<string, string>>();
+  const containerHashes = (path: string): Map<string, string> => {
+    let hashes = recordHashes.get(path);
+    if (hashes) return hashes;
+    hashes = new Map();
+    const full = join(corpusDir, path);
+    if (path.endsWith('.jsonl')) {
+      for (const line of readFileSync(full, 'utf8').split('\n').filter(Boolean)) {
+        const record = JSON.parse(line) as { slug?: string };
+        if (typeof record.slug !== 'string') { failures.push(`${path}: line without a slug`); continue; }
+        if (hashes.has(record.slug)) failures.push(`${path}: duplicate record slug ${record.slug}`);
+        hashes.set(record.slug, sha256Hex(canonicalJson(record)));
+      }
+    } else if (path === 'calendar.ics') {
+      const events = buildSkeleton().calendar;
+      if (readFileSync(full, 'utf8') !== renderCalendarIcs(events)) failures.push('calendar.ics: bytes differ from the rendering of the seeded skeleton calendar');
+      for (const e of events) hashes.set(e.slug, sha256Hex(canonicalJson(e)));
+    }
+    recordHashes.set(path, hashes);
+    return hashes;
+  };
+  const itemsByPath = new Map<string, Set<string>>();
   for (const item of items) {
     if (seenSlugs.has(item.slug)) failures.push(`duplicate manifest slug: ${item.slug}`);
     seenSlugs.add(item.slug);
@@ -97,24 +140,24 @@ export function checkAmaraLife(corpusDir = join(REPO_ROOT, 'eval/data/amara-life
       failures.push(`manifest item ${item.slug}: path ${item.path} does not exist`);
       continue;
     }
-    if (item.content_sha256) {
-      if (!hashed.has(item.path)) {
-        hashed.set(item.path, createHash('sha256').update(readFileSync(p)).digest('hex'));
-      }
-      // Container files (many slugs → one file) legitimately share a hash;
-      // an item hash matching NEITHER the whole file nor any recorded value
-      // means the file drifted from the manifest.
-      if (hashed.get(item.path) !== item.content_sha256) {
-        // Per-item hashes may cover a SLICE of a container file; only flag
-        // when no item for this path matches the file hash at all.
-        warnings.push(`manifest item ${item.slug}: content_sha256 does not match whole-file hash of ${item.path} (per-slice hash?)`);
-      }
+    if (!item.content_sha256) {
+      failures.push(`manifest item ${item.slug}: no content_sha256`);
+      continue;
+    }
+    const container = item.path.endsWith('.jsonl') || item.path === 'calendar.ics';
+    const actual = container ? containerHashes(item.path).get(item.slug) : sha256Hex(readFileSync(p));
+    if (actual === undefined) failures.push(`manifest item ${item.slug}: no record with this slug in ${item.path}`);
+    else if (actual !== item.content_sha256) failures.push(`manifest item ${item.slug}: content_sha256 does not match its ${container ? 'record' : 'file'} in ${item.path}`);
+    if (container) {
+      const set = itemsByPath.get(item.path) ?? new Set<string>();
+      set.add(item.slug);
+      itemsByPath.set(item.path, set);
     }
   }
-  // Collapse slice-hash warnings: if EVERY item for a path mismatches AND
-  // at least one item was expected to match, keep one warning per path.
-  const collapsed = [...new Set(warnings.map(w => w.replace(/manifest item [^:]+: /, '')))];
-  return { check: 'amara-life-v1', failures, warnings: collapsed };
+  for (const [path, hashes] of recordHashes) {
+    for (const slug of hashes.keys()) if (!itemsByPath.get(path)?.has(slug)) failures.push(`${path}: record ${slug} has no manifest item`);
+  }
+  return { check: 'amara-life-v1', failures, warnings };
 }
 
 // ─── 3. qrels ───────────────────────────────────────────────────────
@@ -228,19 +271,111 @@ export function checkGold(goldDir = join(REPO_ROOT, 'eval/data/gold')): CheckRes
       failures.push(`${f}: not valid JSON`);
       continue;
     }
-    // Single-`_example` stubs are honest-but-empty scaffolds (TODOS.md #2).
-    const text = JSON.stringify(parsed);
-    if (text.includes('"_example"')) {
-      warnings.push(`${f}: single-example stub (content pending, tracked in TODOS.md)`);
-    }
+    if (JSON.stringify(parsed).includes('"_example"')) failures.push(`${f}: template stub with an \`_example\` row; gold files must be generated`);
   }
   return { check: 'gold', failures, warnings };
+}
+
+// ─── 6. messy-company-v1 ────────────────────────────────────────────
+
+export function checkMessyCompany(root = join(REPO_ROOT, 'eval/data/messy-company-v1')): CheckResult {
+  return { check: 'messy-company-v1', failures: checkManifest(root), warnings: [] };
+}
+
+// ─── 7. skillopt-method-v1 and -v2 ──────────────────────────────────
+
+export function checkSkilloptMethod(version: 'v1' | 'v2' | 'v3', root = join(REPO_ROOT, `eval/data/skillopt-method-${version}`)): CheckResult {
+  return { check: `skillopt-method-${version}`, failures: checkSkilloptMethodManifest(root, version), warnings: [] };
+}
+
+// ─── 8. negation-pairs ──────────────────────────────────────────────
+
+export function checkNegationPairs(path = NEGATION_PAIRS_DATASET_PATH): CheckResult {
+  try {
+    loadNegationPairsDataset(path);
+    return { check: 'negation-pairs', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof DatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'negation-pairs', failures, warnings: [] };
+  }
+}
+
+// ─── 9. idf-veto-dedup ──────────────────────────────────────────────
+
+export function checkIdfVetoDedup(path = IDF_VETO_DATASET_PATH): CheckResult {
+  try {
+    loadIdfVetoDataset(path);
+    return { check: 'idf-veto-dedup', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof IdfVetoDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'idf-veto-dedup', failures, warnings: [] };
+  }
+}
+
+// ─── 10. session-start-memory ───────────────────────────────────────
+
+export function checkSessionStartMemory(path = SESSION_START_DATASET_PATH): CheckResult {
+  try {
+    loadSessionStartDataset(path);
+    return { check: 'session-start-memory', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof SessionStartDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'session-start-memory', failures, warnings: [] };
+  }
+}
+
+// ─── 11. fixed-card-synthesize ──────────────────────────────────────
+
+export function checkFixedCardSynthesize(path = FIXED_CARD_DATASET_PATH): CheckResult {
+  try {
+    loadFixedCardDataset(path, { verifyCommittedHash: true });
+    return { check: 'fixed-card-synthesize', failures: [], warnings: [] };
+  } catch (err) {
+    const failures = err instanceof FixedCardDatasetValidationError
+      ? [...err.problems]
+      : [err instanceof Error ? err.message : String(err)];
+    return { check: 'fixed-card-synthesize', failures, warnings: [] };
+  }
+}
+
+// ─── 12. harness-loading-registry-v1 ───────────────────────────────
+
+export function checkHarnessLoadingRegistry(dir = join(REPO_ROOT, HARNESS_LOADING_FIXTURE_DIR)): CheckResult {
+  try {
+    loadHarnessLoadingFixture(dir);
+    return { check: 'harness-loading-registry-v1', failures: [], warnings: [] };
+  } catch (err) {
+    const msg = err instanceof HarnessLoadingFixtureValidationError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return { check: 'harness-loading-registry-v1', failures: [msg], warnings: [] };
+  }
+}
+
+// ─── 13. harness-loading-registry-v2 ───────────────────────────────
+
+export function checkHarnessLoadingRegistryV2(dir = join(REPO_ROOT, HARNESS_LOADING_V2_FIXTURE_DIR)): CheckResult {
+  try {
+    loadHarnessLoadingFixture(dir);
+    return { check: 'harness-loading-registry-v2', failures: [], warnings: [] };
+  } catch (err) {
+    const msg = err instanceof HarnessLoadingFixtureValidationError
+      ? err.message
+      : (err instanceof Error ? err.message : String(err));
+    return { check: 'harness-loading-registry-v2', failures: [msg], warnings: [] };
+  }
 }
 
 // ─── CLI ────────────────────────────────────────────────────────────
 
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold()];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize(), checkHarnessLoadingRegistry(), checkHarnessLoadingRegistryV2()];
 }
 
 if (import.meta.main) {

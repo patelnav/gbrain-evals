@@ -43,7 +43,7 @@ import {
   CAT9_CATEGORY,
   type WorkflowScenario,
 } from '../../eval/runner/cat9-workflows.ts';
-import { assertNoRawToolOutput, type GroundTruthPage } from '../../eval/runner/judge.ts';
+import { assertNoRawToolOutput, JUDGE_PROMPT_VERSION, type GroundTruthPage } from '../../eval/runner/judge.ts';
 import { loadReceipt, receiptPath } from '../../eval/runner/receipt.ts';
 
 function tmpReportsRoot(prefix: string): string {
@@ -518,7 +518,10 @@ describe('Cat 9 runCat9 integration', () => {
     expect(receipt.verdict).toBe('partial'); // baseline_only → partial (no real gate yet)
     expect(receipt.n_total).toBe(2);
     expect(receipt.n_scored).toBe(2);
-    expect(receipt.judge).toEqual({ model: 'claude-haiku-4-5-20251001', temperature: 0 });
+    expect(receipt.judge).toEqual({ model: 'gpt-6.3-astra', temperature: null });
+    expect(receipt.resolved_config!.agent_temperature).toBe(0);
+    expect(receipt.resolved_config!.judge_temperature).toBe(0);
+    expect(receipt.resolved_config!.judge_prompt_version).toBe(JUDGE_PROMPT_VERSION);
     // WS5: search config provenance recorded (stub state built outside adapter.init).
     expect(receipt.resolved_config!.search_config).toContain('not_pinned');
 
@@ -529,6 +532,22 @@ describe('Cat 9 runCat9 integration', () => {
     expect(bundleFiles).toContain('transcript.md');
     expect(bundleFiles).toContain('scorecard.json');
     expect(bundleFiles).toContain('judge-notes.md');
+  });
+
+  // Value: protects=a Cat 9 run with an unpriced judge or agent model is refused before any agent turn is paid for; fails_when=runCat9 leaves the price lookup to scoreAnswer, after each scenario's agent loop has spent; why_new=Cat 9 never checked its judge price up front (#219); seam=none; no_claim=stub clients, no provider call
+  test('an unpriced judge or agent model is refused before any agent call', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const state: any = { engine: {}, poisonFixtures: [] };
+    const scenarios: WorkflowScenario[] = [
+      { id: 's1', workflow: 'briefing', text: 't', ground_truth_slugs: [], rubric: [{ id: 'c', criterion: 'x', weight: 1 }] },
+    ];
+    let agentCalls = 0;
+    const agentClient = { messages: { create: async () => { agentCalls++; return makeAgentClient().messages.create({} as never); } } } as unknown as Anthropic;
+    const { runCat9 } = await import('../../eval/runner/cat9-workflows.ts');
+    const base = { scenarios, state, pagesBySlug: new Map<string, GroundTruthPage>(), agentClient, judgeClient: makeJudgeClient('pass'), concurrency: 1, reportsRoot: tmpReportsRoot('cat9-unpriced-') };
+    await expect(runCat9({ ...base, judge: { model: 'claude-unpriced-judge-9' } })).rejects.toThrow('no chat price for anthropic:claude-unpriced-judge-9');
+    await expect(runCat9({ ...base, model: 'claude-unpriced-agent-9' })).rejects.toThrow('no chat price for anthropic:claude-unpriced-agent-9');
+    expect(agentCalls).toBe(0);
   });
 
   test('mixed verdicts produce a fractional pass rate', async () => {
@@ -720,6 +739,7 @@ describe('Cat 8 runCat8 integration', () => {
     const receipt = loadReceipt(receiptPath(CAT8_CATEGORY, reportsRoot));
     expect(receipt.run_status).toBe('completed');
     expect(receipt.verdict).toBe('partial'); // baseline_only → partial
+    expect(receipt.resolved_config!.agent_temperature).toBe(0);
     expect(receipt.n_total).toBe(2);
     expect(receipt.n_scored).toBe(2);
     expect(receipt.gbrain_version).not.toBe('');

@@ -12,7 +12,8 @@
  *                           shared with shootout-driver.ts via
  *                           queries/relational.ts)
  *   - fuzzy                 Tier 5 hand-authored vague-recall queries
- *   - externally-authored   Tier 5.5 synthetic-outsider queries
+ *   - synthetic-outsider    Tier 5.5 AI-authored placeholder queries (tier id
+ *                           `externally-authored`; no outside author wrote them)
  * Tier 5/5.5 items whose gold.relevant is empty (abstention, judge-only
  * answer-string) are excluded from retrieval means per the NaN contract in
  * types.ts recallAtK and reported as excluded (audit adapters-queries-07:
@@ -21,8 +22,8 @@
  * Usage:
  *   bun eval/runner/multi-adapter.ts [--adapter <name>] [--queries <set>] [--json]
  *
- *   --adapter <name>        gbrain | vector-grep-rrf-fusion | grep-only |
- *                           vector | all (default all). Both `--adapter NAME`
+ *   --adapter <name>        gbrain | graph-oracle-parse | vector-grep-rrf-fusion |
+ *                           grep-only | vector | all (default all). Both `--adapter NAME`
  *                           and `--adapter=NAME` parse; an unknown name is an
  *                           error, never a silent run-everything
  *                           (audit orchestrators-11).
@@ -31,12 +32,34 @@
  *                           eval/data/gold/brainbench-<name>-subset.json
  *   --json                  machine-readable JSON on stdout
  *   --receipt-path <path>   override the receipt location (tests)
+ *   --gbrain <checkout>[@ref]  the gbrain build under test (or GBRAIN_UNDER_TEST)
+ *   --pg-url <admin url>    Postgres admin URL for GBRAIN_EVAL_ENGINE=postgres (or LIFECYCLE_PG_URL)
+ *   --stub-embed            hermetic: gbrain's embed transport returns token-hash
+ *                           vectors, so the gbrain row runs keyless (not publishable)
+ *
+ * Engine (gbrain RUST_ENGINE.md gate E2, "BrainBench Cats 1+2 (graph on)"):
+ * GBRAIN_EVAL_ENGINE=pglite|postgres|rust opens the gbrain and graph-oracle-parse
+ * brains through eval-engine.ts's openGateEngine, and every gbrain module comes
+ * from the build --gbrain names. With an engine, a --gbrain build or --stub-embed,
+ * only those two rows run (ENGINE_ADAPTERS); the others never open a gbrain engine
+ * of their choosing. Unset, every row runs on the pinned gbrain's in-memory PGLite,
+ * as before.
  *
  * Env:
  *   BRAINBENCH_N            runs per adapter (default 5). Non-numeric / < 1
  *                           values fall back to 5 with a warning instead of
  *                           producing zero runs + a crash
  *                           (audit orchestrators-12).
+ *   BRAINBENCH_EMBEDDER     optional provider:model override for local
+ *                           retrieval runs (default openai:text-embedding-3-large),
+ *                           e.g. llama-server:nomic-embed-text with
+ *                           LLAMA_SERVER_BASE_URL, or openai:nomic-embed-text
+ *                           with OPENAI_BASE_URL.
+ *                           Must be paired with BRAINBENCH_EMBEDDING_DIMENSIONS
+ *                           (both or neither). Marks the receipt publishable: false.
+ *   BRAINBENCH_EMBEDDING_DIMENSIONS
+ *                           positive integer vector width in 1..16000 (default
+ *                           1536), paired with BRAINBENCH_EMBEDDER.
  *
  * Receipt: eval/reports/multi-adapter/receipt.json (WS0 contract). Probe
  * universe = adapter x applicable gold-bearing query; an adapter crash is a
@@ -45,22 +68,100 @@
  */
 
 import { readFileSync } from 'fs';
-import { PGLiteEngine } from 'gbrain/pglite-engine';
-import { runExtract } from 'gbrain/extract';
+import type { BrainEngine } from 'gbrain/engine';
+import type * as Extract from 'gbrain/extract';
+import type * as Gateway from 'gbrain/ai/gateway';
+import { importGbrain } from './gbrain-under-test.ts';
+import {
+  EvalEngineUnavailable, gateReceiptPath, gateRunnerContext, gateRunnerReceiptFields, openGateEngine, preflightGateEngine, refuseEvalEngine,
+  type EvalEngineKind, type GateRunnerContext, type ScratchEvalEngine,
+} from './eval-engine.ts';
 import { RipgrepBm25Adapter } from './adapters/grep-only.ts';
 import { VectorOnlyAdapter } from './adapters/vector.ts';
 import { HybridNoGraphAdapter } from './adapters/vector-grep-rrf-fusion.ts';
+import { GbrainInlineAdapter } from './adapters/gbrain-inline.ts';
 import type { Adapter, Page, Query, RankedDoc } from './types.ts';
 import { precisionAtK, recallAtK, sanitizePage, sanitizeQuery } from './types.ts';
 import { buildRelationalQueries, loadWorldCorpus, type RichPage } from './queries/relational.ts';
 import { getTier5FuzzyQueries, getTier5_5SyntheticQueries } from './queries/index.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
-import { writeReceipt, receiptPath, RECEIPT_SCHEMA_VERSION, BENCHMARK_VERSION } from './receipt.ts';
+import { writeReceipt, RECEIPT_SCHEMA_VERSION, BENCHMARK_VERSION } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
-import { retrievalPins, RETRIEVAL_EMBEDDER, RETRIEVAL_DIMENSIONS, observedSearchFailures } from './retrieval-pins.ts';
+import {
+  retrievalPins,
+  resolveRetrievalEmbedder,
+  observedSearchFailures,
+  type ResolvedRetrievalEmbedder,
+} from './retrieval-pins.ts';
 import { createHash } from 'crypto';
 
 export const BASELINE_SEARCH_CONFIG = retrievalPins();
+
+/**
+ * The "gbrain" row is the product path: hybridSearch over an imported and
+ * link-extracted brain, with relational retrieval on. It answers every query
+ * family from the question text alone (C-10, audit 2026-09-28).
+ */
+export const GBRAIN_PRODUCT_SEARCH_CONFIG: Readonly<Record<string, string>> = {
+  ...BASELINE_SEARCH_CONFIG,
+  'search.relational_retrieval': 'true',
+};
+
+/** Adapters that record one search observation per query and must account for every one. */
+const OBSERVED_ADAPTERS = new Set(['gbrain', 'vector-grep-rrf-fusion']);
+
+export function createGbrainProductAdapter(o: {
+  engine?: { kind: EvalEngineKind; pgAdminUrl?: string };
+  productRoot?: string;
+  expectStubTransport?: boolean;
+  embeddingModel?: string;
+  embeddingDimensions?: number;
+} = {}): GbrainInlineAdapter {
+  const { embeddingModel, embeddingDimensions, ...rest } = o;
+  const embedder = embeddingModel !== undefined && embeddingDimensions !== undefined
+    ? { model: embeddingModel, dimensions: embeddingDimensions }
+    : resolveRetrievalEmbedder();
+  return new GbrainInlineAdapter({
+    topK: TOP_K,
+    extract: true,
+    searchConfig: { ...GBRAIN_PRODUCT_SEARCH_CONFIG },
+    ...rest,
+    embeddingModel: embeddingModel ?? embedder.model,
+    embeddingDimensions: embeddingDimensions ?? embedder.dimensions,
+  }, 'gbrain');
+}
+
+/** The rows that open their brain on the gate engine from the build under test. */
+export const ENGINE_ADAPTERS: ReadonlySet<string> = new Set(['gbrain', 'graph-oracle-parse']);
+
+/** Texts and characters the stub transport embedded: what a live run would send to the provider. */
+export interface StubEmbedCount { transport: 'token-hash'; texts: number; chars: number }
+
+/**
+ * Install a token-hash embed transport in the build's gateway (process-global), so
+ * the gbrain row embeds keyless. Each token adds to one dimension, so pages that
+ * share words get similar vectors. A dummy OPENAI_API_KEY is set only when none is,
+ * because the gateway refuses a provider with no key before reaching the transport.
+ */
+export async function installStubEmbed(ctx: GateRunnerContext): Promise<StubEmbedCount> {
+  const gw = await importGbrain<typeof Gateway>(ctx.gut, 'src/core/ai/gateway.ts');
+  if (!process.env.OPENAI_API_KEY) process.env.OPENAI_API_KEY = 'dummy-embed-transport-stubbed';
+  const count: StubEmbedCount = { transport: 'token-hash', texts: 0, chars: 0 };
+  const embed = (text: string, dims: number): number[] => {
+    const vec = new Array<number>(dims).fill(0);
+    for (const tok of new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length > 2))) {
+      vec[createHash('sha256').update(tok).digest().readUInt32BE(0) % dims] += 1;
+    }
+    const norm = Math.sqrt(vec.reduce((a, b) => a + b * b, 0)) || 1;
+    return vec.map(x => x / norm);
+  };
+  gw.__setEmbedTransportForTests((async (params: { values: string[] }) => {
+    count.texts += params.values.length;
+    count.chars += params.values.reduce((s, v) => s + v.length, 0);
+    return { embeddings: params.values.map(v => embed(v, gw.getEmbeddingDimensions())), values: params.values, warnings: [], usage: { tokens: 0 } };
+  }) as unknown as Parameters<typeof gw.__setEmbedTransportForTests>[0]);
+  return count;
+}
 
 const TOP_K = 5;
 
@@ -100,43 +201,46 @@ export function collectFamilies(pages: RichPage[], source: QuerySource): QueryFa
     out.push(splitByGold('fuzzy', getTier5FuzzyQueries()));
   }
   if (source === 'tier5.5' || source === 'all') {
-    out.push(splitByGold('externally-authored', getTier5_5SyntheticQueries()));
+    out.push(splitByGold('synthetic-outsider', getTier5_5SyntheticQueries()));
   }
   return out;
 }
 
 /**
- * The inline GbrainAfterAdapter below only understands the 4 relational
- * templates — it parses query text into a graph traversal and returns []
- * for anything else. Scoring it on fuzzy / externally-authored questions
- * would publish a 0% row that says nothing about gbrain-the-product (whose
- * fuzzy path is hybridSearch, represented here by vector-grep-rrf-fusion).
- * Rows are omitted as "not applicable" instead of shipped as fake zeros.
- * Curated subsets keep their historical behavior (run on every adapter).
+ * The graph-oracle-parse adapter below only understands the 4 relational
+ * templates: it parses query text into a graph traversal and returns []
+ * for anything else. Scoring it on fuzzy / synthetic-outsider questions
+ * would publish a 0% row that says nothing. Rows are omitted as "not
+ * applicable" instead of shipped as fake zeros. Curated subsets keep their
+ * historical behavior (run on every adapter).
  */
-const RELATIONAL_ONLY_ADAPTERS = new Set(['gbrain']);
+const RELATIONAL_ONLY_ADAPTERS = new Set(['graph-oracle-parse']);
 
 export function familiesForAdapter(adapterName: string, families: QueryFamily[]): QueryFamily[] {
   if (!RELATIONAL_ONLY_ADAPTERS.has(adapterName)) return families;
   return families.filter(f => f.family === 'relational' || f.family.startsWith('subset:'));
 }
 
-// ─── gbrain adapter (inline, wraps existing engine) ─────────
+// ─── Graph traversal with oracle query parsing ─────────
 
 /**
- * Minimal gbrain adapter for the side-by-side run. Wraps PGLiteEngine +
- * extract + the same graph-first-then-grep strategy used in before-after.ts.
- *
- * When the dedicated GbrainAdapter class ships (separate commit), this
- * inline wrapper is the bridge — same semantics, different surface.
+ * NOT the product path. This adapter regex-parses exactly the four query
+ * templates that queries/relational.ts emits, maps each to the link types
+ * the gold was built from, resolves the named entity through an exact title
+ * map, and then traverses the graph. It measures traversePaths given oracle
+ * parsing, so it is an upper-bound diagnostic for the relational family.
+ * Until 2026-09-28 this row was published as "gbrain" (C-10); the "gbrain"
+ * row is now createGbrainProductAdapter().
  */
-class GbrainAfterAdapter implements Adapter {
-  readonly name = 'gbrain';
+class GraphOracleParseAdapter implements Adapter {
+  readonly name = 'graph-oracle-parse';
+
+  constructor(private readonly ctx: GateRunnerContext) {}
 
   async init(rawPages: Page[]): Promise<unknown> {
-    const engine = new PGLiteEngine();
-    await engine.connect({});
-    await engine.initSchema();
+    const { runExtract } = await importGbrain<typeof Extract>(this.ctx.gut, 'src/commands/extract.ts');
+    const scratch = await openGateEngine(this.ctx, 'graph_oracle');
+    const engine = scratch.engine;
     for (const p of rawPages) {
       await engine.putPage(p.slug, {
         type: p.type,
@@ -159,12 +263,12 @@ class GbrainAfterAdapter implements Adapter {
     for (const p of rawPages) {
       contentBySlug.set(p.slug, `${p.title}\n${p.compiled_truth}\n${p.timeline}`);
     }
-    return { engine, contentBySlug };
+    return { scratch, engine, contentBySlug };
   }
 
   async query(q: Query, state: unknown): Promise<RankedDoc[]> {
     const { engine, contentBySlug } = state as {
-      engine: PGLiteEngine;
+      engine: BrainEngine;
       contentBySlug: Map<string, string>;
     };
 
@@ -211,8 +315,7 @@ class GbrainAfterAdapter implements Adapter {
   }
 
   async teardown(state: unknown): Promise<void> {
-    const { engine } = state as { engine: PGLiteEngine };
-    await engine.disconnect();
+    await (state as { scratch: ScratchEvalEngine }).scratch.close();
   }
 }
 
@@ -351,6 +454,7 @@ async function scoreOneRun(
   adapter: Adapter,
   pages: Page[],
   families: QueryFamily[],
+  embedder: ResolvedRetrievalEmbedder,
 ): Promise<{ perQuery: PerQueryScore[]; config: unknown; observed: unknown }> {
   // Day 9 sealed qrels enforcement (codex fix #1, #2, #3):
   // Build sanitized copies with no `_facts` and no `gold` fields before
@@ -360,7 +464,7 @@ async function scoreOneRun(
   const state = await adapter.init(publicPages, {
     name: adapter.name,
     searchConfig: BASELINE_SEARCH_CONFIG,
-    shootout: { embedder: RETRIEVAL_EMBEDDER, dim: RETRIEVAL_DIMENSIONS, searchMode: 'balanced' },
+    shootout: { embedder: embedder.model, dim: embedder.dimensions, searchMode: 'balanced' },
   });
   const out: PerQueryScore[] = [];
   try {
@@ -454,6 +558,7 @@ async function scoreAdapter(
   pages: Page[],
   families: QueryFamily[],
   runs: number,
+  embedder: ResolvedRetrievalEmbedder,
 ): Promise<{ scorecards: AdapterScorecard[]; firstRun: PerQueryScore[]; runDetails: Array<{ seed: number; perQuery: PerQueryScore[]; config: unknown; observed: unknown }> }> {
   const perRunAggregates: Map<string, FamilyRunAggregate>[] = [];
   let firstRun: PerQueryScore[] = [];
@@ -464,7 +569,7 @@ async function scoreAdapter(
     // that produces a minimally-scrambled permutation; doesn't matter
     // for correctness since we aggregate across runs.
     const shuffled = shuffleSeeded(pages, i + 1);
-    const detail = await scoreOneRun(adapter, shuffled, families);
+    const detail = await scoreOneRun(adapter, shuffled, families, embedder);
     const perQuery = detail.perQuery;
     runDetails.push({ seed: i + 1, ...detail });
     if (i === 0) firstRun = perQuery;
@@ -558,6 +663,7 @@ export interface CliArgs {
   subset?: string;
   queries: QuerySource;
   receiptPathOverride?: string;
+  stubEmbed?: boolean;
 }
 
 const QUERY_SOURCES: readonly QuerySource[] = ['relational', 'tier5', 'tier5.5', 'all'];
@@ -585,6 +691,9 @@ export function parseCliArgs(argv: string[]): CliArgs {
     else if (a === '--include-subset') out.subset = takeValue('--include-subset', ++i);
     else if (a.startsWith('--include-subset=')) out.subset = a.slice('--include-subset='.length);
     else if (a === '--receipt-path') out.receiptPathOverride = takeValue('--receipt-path', ++i);
+    else if (a === '--stub-embed') out.stubEmbed = true;
+    else if (a === '--gbrain' || a === '--pg-url') takeValue(a, ++i);
+    else if (a.startsWith('--gbrain=') || a.startsWith('--pg-url=')) continue;
     else throw new Error(`unknown arg: ${a}`);
   }
   if (!QUERY_SOURCES.includes(out.queries)) {
@@ -609,9 +718,20 @@ export function selectAdapters(all: Adapter[], only: string | undefined): Adapte
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const cli = parseCliArgs(argv);
+  const embedder = resolveRetrievalEmbedder();
   const startedAt = new Date().toISOString();
   const runsPerAdapter = resolveRunsPerAdapter(process.env.BRAINBENCH_N);
   const log = cli.json ? () => {} : console.log;
+  const ctx = gateRunnerContext(argv);
+  const gated = ctx.requested !== null || ctx.gut.overlay !== null || cli.stubEmbed === true;
+  if (gated && cli.adapter !== undefined && cli.adapter !== 'all' && !ENGINE_ADAPTERS.has(cli.adapter)) {
+    refuseEvalEngine(new EvalEngineUnavailable(ctx.kind, 'engine_not_supported_by_runner', `the ${cli.adapter} row never opens the gate engine or the --gbrain build; only ${[...ENGINE_ADAPTERS].join(' and ')} do.`), 'multi-adapter');
+  }
+  try { await preflightGateEngine(ctx); } catch (e) {
+    if (e instanceof EvalEngineUnavailable) refuseEvalEngine(e, 'multi-adapter (Cats 1+2)');
+    throw e;
+  }
+  const stubEmbed = cli.stubEmbed ? await installStubEmbed(ctx) : null;
 
   log('# BrainBench — multi-adapter side-by-side\n');
   log(`Generated: ${new Date().toISOString().slice(0, 19)}`);
@@ -637,12 +757,25 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   log('');
 
   const allAdapters: Adapter[] = [
-    new GbrainAfterAdapter(),
+    createGbrainProductAdapter({
+      ...(ctx.requested ? { engine: { kind: ctx.kind, pgAdminUrl: ctx.pgAdminUrl } } : {}),
+      ...(ctx.gut.overlay ? { productRoot: ctx.gut.root } : {}),
+      ...(stubEmbed ? { expectStubTransport: true } : {}),
+      embeddingModel: embedder.model,
+      embeddingDimensions: embedder.dimensions,
+    }),
+    new GraphOracleParseAdapter(ctx),
     new HybridNoGraphAdapter(),
     new RipgrepBm25Adapter(),
     new VectorOnlyAdapter(),
   ];
-  const adapters = selectAdapters(allAdapters, cli.adapter);
+  const adapters = selectAdapters(gated ? allAdapters.filter(a => ENGINE_ADAPTERS.has(a.name)) : allAdapters, cli.adapter);
+  if (gated) {
+    log(`Engine: ${ctx.kind}${ctx.requested ? '' : ' (default)'}, gbrain ${ctx.gut.version}${stubEmbed ? ', stub embeddings (token-hash, keyless)' : ''}; rows not run on it: ${allAdapters.filter(a => !ENGINE_ADAPTERS.has(a.name)).map(a => a.name).join(', ')}\n`);
+  }
+  if (embedder.overridden) {
+    log(`Embedder override: ${embedder.model} (${embedder.dimensions}d, publishable=false)\n`);
+  }
 
   // Probe universe: adapter x applicable gold-bearing query.
   let expectedProbes = 0;
@@ -659,7 +792,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const fams = familiesForAdapter(a.name, families);
     const skippedFams = families.filter(f => !fams.includes(f)).map(f => f.family);
     if (skippedFams.length > 0) {
-      log(`- ${a.name}: not applicable to [${skippedFams.join(', ')}] (inline relational wrapper; gbrain's fuzzy path is hybridSearch, see vector-grep-rrf-fusion)`);
+      log(`- ${a.name}: not applicable to [${skippedFams.join(', ')}] (oracle template parser; the gbrain row covers every family)`);
     }
     if (fams.length === 0 || fams.every(f => f.queries.length === 0)) {
       log(`- ${a.name}: no applicable gold-bearing queries; skipping init.`);
@@ -668,7 +801,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     log(`- ${a.name} ...`);
     const t0 = Date.now();
     try {
-      const { scorecards: sc, firstRun, runDetails } = await scoreAdapter(a, pages, fams, runsPerAdapter);
+      const { scorecards: sc, firstRun, runDetails } = await scoreAdapter(a, pages, fams, runsPerAdapter, embedder);
       runsByAdapter[a.name] = runDetails;
       for (const p of firstRun) {
         if (p.error) acc.error(`${a.name}:${p.query_id}`, 'sut', p.error);
@@ -676,7 +809,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       }
       for (const run of runDetails) {
         if (run.perQuery.some(p => p.error) && !failedAdapters.includes(a.name)) failedAdapters.push(a.name);
-        const failures = observedSearchFailures(run.observed, a.name === 'vector-grep-rrf-fusion' ? run.perQuery.length : undefined);
+        const failures = observedSearchFailures(run.observed, OBSERVED_ADAPTERS.has(a.name) ? run.perQuery.length : undefined);
         if (failures.length) {
           if (!failedAdapters.includes(a.name)) failedAdapters.push(a.name);
           for (const failure of failures) {
@@ -743,7 +876,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const verdict: 'pass' | 'partial' | 'fail' = failedAdapters.length === 0
     ? 'pass'
     : (scorecards.length > 0 ? 'partial' : 'fail');
-  const receiptFile = cli.receiptPathOverride ?? receiptPath('multi-adapter');
+  const receiptFile = cli.receiptPathOverride ?? gateReceiptPath(ctx, 'multi-adapter');
   writeReceipt(receiptFile, {
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
@@ -754,17 +887,19 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     n_scored: summary.n_scored,
     completion_rate: summary.completion_rate,
     errors: summary.errors,
-    publishable: summary.publishable && failedAdapters.length === 0,
-    gbrain_version: gbrainVersion(),
+    publishable: summary.publishable && failedAdapters.length === 0 && !stubEmbed && !embedder.overridden,
+    gbrain_version: ctx.gut.overlay ? ctx.gut.version : gbrainVersion(),
     gbrain_pin: gbrainPin(),
+    ...gateRunnerReceiptFields(ctx),
     resolved_config: {
       adapters: adapters.map(a => a.name),
       failed_adapters: failedAdapters,
       runs_per_adapter: runsPerAdapter,
       top_k: TOP_K,
       result_unit: 'first five ranked page results from each adapter; adapter retrieval pools differ',
-      embedding_model: RETRIEVAL_EMBEDDER,
-      embedding_dimensions: RETRIEVAL_DIMENSIONS,
+      embedding_model: embedder.model,
+      embedding_dimensions: embedder.dimensions,
+      ...(embedder.overridden ? { embedding_override: true } : {}),
       hybrid_search_config: BASELINE_SEARCH_CONFIG,
       corpus_sha256: createHash('sha256').update(JSON.stringify(pages)).digest('hex'),
       queries_sha256: createHash('sha256').update(JSON.stringify(families)).digest('hex'),
@@ -775,6 +910,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         excluded_no_gold: f.excluded_no_gold,
       })),
       relational_builder: 'eval/runner/queries/relational.ts buildRelationalQueries (shared with shootout-driver.ts)',
+      ...(stubEmbed ? { stub_embed: stubEmbed } : {}),
     },
     started_at: startedAt,
     finished_at: new Date().toISOString(),

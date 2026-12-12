@@ -1,19 +1,16 @@
 /**
  * BrainBench Cat 18 — embedding-provider A/B on the synthetic-v1 corpus.
  *
- * Headline question: how do OpenAI, Voyage, and ZeroEntropy EMBEDDERS rank
- * against the same query set on the same corpus? Backs the v0.36.2.0 README
- * claim that ZeroEntropy beats OpenAI/Voyage on price + speed.
+ * Headline question: how do OpenAI and Voyage EMBEDDERS rank
+ * against the same query set on the same corpus?
  *
  * ── Feature boundary ─────────────────────────────────────────────────
  * UNDER TEST: gbrain's embedding pipeline end to end — configureGateway per
  * provider, importFromContent inline embeds, and hybridSearch's keyword +
  * vector RRF retrieval. Search mode is pinned to 'balanced' and the reranker
  * is pinned OFF in EVERY cell (WS5): cells differ ONLY by embedder. The
- * previous version of this runner relied on gbrain's default mode, which
- * silently enabled the zerank-2 reranker whenever ZEROENTROPY_API_KEY was
- * set — the "embedder A/B" was actually embedder+ZE-reranker (audit
- * cats18-21-03).
+ * previous version relied on the default mode and could silently enable
+ * reranking with an ambient provider key (audit cats18-21-03).
  * LEGITIMATELY SEEDED/STUBBED: the synthetic-v1 corpus + auto-derived query
  * set (committed fixtures), and — under --stub-embed only — the embed HTTP
  * transport (deterministic feature-hash vectors via the gateway test seam).
@@ -43,7 +40,7 @@
  *
  * Run:
  *   bun eval/runner/cat18-embedding-providers.ts
- *   CAT18_PROVIDERS=openai,zeroentropy bun eval/runner/cat18-embedding-providers.ts
+ *   CAT18_PROVIDERS=openai,voyage bun eval/runner/cat18-embedding-providers.ts
  *   bun eval/runner/cat18-embedding-providers.ts --stub-embed   # hermetic, no keys
  */
 
@@ -51,7 +48,7 @@ import { writeFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { PGLiteEngine } from 'gbrain/pglite-engine';
-import { importFromContent } from 'gbrain/import-file';
+import { importFromContentEmbedded } from './import-embedded.ts';
 import {
   configureGateway,
   getEmbeddingDimensions,
@@ -62,7 +59,7 @@ import type { SearchResult, HybridSearchMeta } from 'gbrain/types';
 import { loadSyntheticV1, syntheticQueries, type SyntheticPage, type SyntheticQuery } from './synthetic-corpus-loader.ts';
 import { uniqueInOrder, recallAtK, reciprocalRank, percentile } from './metrics.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
-import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt } from './receipt.ts';
+import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, gateFromEnv, type Receipt, type ProbeError, type FailureOrigin } from './receipt.ts';
 import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-version.ts';
 
 export const CAT18_CATEGORY = 'cat18-embedding-providers';
@@ -86,8 +83,8 @@ export const DEFAULT_MIN_RECALL = 0.2;
 /**
  * WS5 pin — applied via engine.setConfig BEFORE ingest in every cell and
  * echoed into the receipt's resolved_config. Never rely on mode defaults:
- * gbrain's default 'balanced' bundle enables the zerank-2 reranker when
- * ZEROENTROPY_API_KEY is set. expansion/autocut off for determinism (no LLM
+ * gbrain's default 'balanced' bundle can enable reranking with an ambient
+ * provider key. expansion/autocut off for determinism (no LLM
  * in the loop, no score-cliff trimming confounding recall); tokenBudget
  * effectively unbounded so payload packing never drops ranked results.
  */
@@ -102,16 +99,14 @@ export const PINNED_CONFIG: Record<string, string> = {
 const PROVIDER_ENV_KEY: Record<string, string> = {
   openai: 'OPENAI_API_KEY',
   voyage: 'VOYAGE_API_KEY',
-  zeroentropy: 'ZEROENTROPY_API_KEY',
 };
 
-export const PROVIDERS_DEFAULT = ['openai', 'voyage', 'zeroentropy'];
+export const PROVIDERS_DEFAULT = ['openai', 'voyage'];
 
 export function providerConfig(name: string): { embedder: string; dim: number } {
   switch (name) {
     case 'openai': return { embedder: 'openai:text-embedding-3-large', dim: 1536 };
     case 'voyage': return { embedder: 'voyage:voyage-3-large', dim: 1024 };
-    case 'zeroentropy': return { embedder: 'zeroentropyai:zembed-1', dim: 1280 };
     default: throw new Error(`unknown provider: ${name}`);
   }
 }
@@ -182,6 +177,60 @@ export function scoreQuery(resultSlugs: string[], relevantSlugs: string[], k: nu
   };
 }
 
+export interface QueryEvidence {
+  probe_id: string;
+  query_id: string;
+  status: 'scored' | 'error';
+  scored: boolean;
+  ranked_ids: string[] | null;
+  relevant_ids: string[];
+  k: number;
+  recall_at_10: number | null;
+  mrr: number | null;
+  top1_hit_rate: 0 | 1 | null;
+  query_ms: number | null;
+  error: ProbeError | null;
+}
+
+export function queryEvidence(
+  cell: string,
+  query: SyntheticQuery,
+  k: number,
+  rankedIds: string[] | null,
+  queryMs: number | null,
+  outcome: QueryScore | ProbeError,
+): QueryEvidence {
+  const score = 'recall' in outcome ? outcome : null;
+  return {
+    probe_id: `${cell}:${query.id}`,
+    query_id: query.id,
+    status: score ? 'scored' : 'error',
+    scored: score !== null,
+    ranked_ids: rankedIds === null ? null : uniqueInOrder(rankedIds).slice(0, k),
+    relevant_ids: uniqueInOrder(query.relevant_slugs),
+    k,
+    recall_at_10: score?.recall ?? null,
+    mrr: score?.rr ?? null,
+    top1_hit_rate: score ? (score.top1 ? 1 : 0) : null,
+    query_ms: queryMs,
+    error: 'origin' in outcome ? outcome : null,
+  };
+}
+
+export function recordQueryFailure(
+  acc: ProbeAccounting,
+  cell: string,
+  query: SyntheticQuery,
+  k: number,
+  origin: FailureOrigin,
+  message: string,
+  rankedIds: string[] | null = null,
+  queryMs: number | null = null,
+): QueryEvidence {
+  acc.error(`${cell}:${query.id}`, origin, message);
+  return queryEvidence(cell, query, k, rankedIds, queryMs, acc.summary().errors.at(-1)!);
+}
+
 // ─── Cell report ─────────────────────────────────────────────────────
 
 export interface ProviderCell {
@@ -202,6 +251,7 @@ export interface ProviderCell {
   queries_total: number;
   queries_scored: number;
   query_errors: number;
+  per_query?: QueryEvidence[];
   degraded_queries: number;
   rerank_scored_queries: number;
   // Metrics over scored queries (null when nothing scored).
@@ -241,6 +291,7 @@ export async function runProviderCell(
   const pinned = opts.pinned ?? PINNED_CONFIG;
   const { embedder, dim } = providerConfig(name);
   const probeId = (q: SyntheticQuery): string => `${name}:${q.id}`;
+  const perQuery: QueryEvidence[] = [];
 
   const cell: ProviderCell = {
     cell: name, embedder, dim,
@@ -248,6 +299,7 @@ export async function runProviderCell(
     pages_total: 0, pages_embedded: 0, chunks_total: 0, chunks_embedded: 0,
     embedding_column: null,
     queries_total: queries.length, queries_scored: 0, query_errors: 0,
+    per_query: perQuery,
     degraded_queries: 0, rerank_scored_queries: 0,
     mrr: null, recall_at_10: null, top1_hit_rate: null,
     mean_query_ms: null, p50_query_ms: null, embed_ingest_ms: 0,
@@ -279,7 +331,7 @@ export async function runProviderCell(
     try {
       for (const p of pages) {
         try {
-          await importFromContent(engine, p.slug, p.body, { noEmbed: false });
+          await importFromContentEmbedded(engine, p.slug, p.body, { noEmbed: false });
           cell.ingest_ok++;
         } catch (e: any) {
           cell.ingest_fail++;
@@ -318,7 +370,7 @@ export async function runProviderCell(
         (cell.first_ingest_error ? ` (first error: ${cell.first_ingest_error})` : ''),
       );
       for (const q of queries) {
-        acc.error(probeId(q), 'dependency', `cell ${name}: ${cell.invalid_reasons[0]}`);
+        perQuery.push(recordQueryFailure(acc, name, q, k, 'dependency', `cell ${name}: ${cell.invalid_reasons[0]}`));
       }
       cell.query_errors = queries.length;
       return cell;
@@ -341,7 +393,7 @@ export async function runProviderCell(
         });
       } catch (e: any) {
         cell.query_errors++;
-        acc.error(probeId(q), 'dependency', `cell ${name} query ${q.id}: hybridSearch failed: ${e?.message ?? e}`);
+        perQuery.push(recordQueryFailure(acc, name, q, k, 'dependency', `cell ${name} query ${q.id}: hybridSearch failed: ${e?.message ?? e}`, null, Date.now() - t));
         continue;
       } finally {
         console.log = origLog;
@@ -354,7 +406,7 @@ export async function runProviderCell(
       // reranker must NOT have fired (this is an embedder-only comparison).
       if (meta?.mode && meta.mode !== pinned['search.mode']) {
         cell.query_errors++;
-        acc.error(probeId(q), 'harness', `cell ${name} query ${q.id}: resolved mode '${meta.mode}' != pinned '${pinned['search.mode']}'`);
+        perQuery.push(recordQueryFailure(acc, name, q, k, 'harness', `cell ${name} query ${q.id}: resolved mode '${meta.mode}' != pinned '${pinned['search.mode']}'`, results.map(r => r.slug), ms));
         cell.invalid_reasons.push(`mode pin failed on ${q.id}`);
         continue;
       }
@@ -362,7 +414,7 @@ export async function runProviderCell(
       if (rerankFired) {
         cell.rerank_scored_queries++;
         cell.query_errors++;
-        acc.error(probeId(q), 'harness', `cell ${name} query ${q.id}: reranker fired despite search.reranker.enabled=false pin`);
+        perQuery.push(recordQueryFailure(acc, name, q, k, 'harness', `cell ${name} query ${q.id}: reranker fired despite search.reranker.enabled=false pin`, results.map(r => r.slug), ms));
         cell.invalid_reasons.push(`reranker pin failed on ${q.id}`);
         continue;
       }
@@ -374,10 +426,11 @@ export async function runProviderCell(
       if (vectorDegraded) {
         cell.degraded_queries++;
         cell.query_errors++;
-        acc.error(
-          probeId(q), 'dependency',
+        perQuery.push(recordQueryFailure(
+          acc, name, q, k, 'dependency',
           `cell ${name} query ${q.id}: vector arm degraded (${stages.join(',') || 'vector_enabled=false'}) — keyword-only result under an embedder label`,
-        );
+          results.map(r => r.slug), ms,
+        ));
         continue;
       }
 
@@ -385,10 +438,11 @@ export async function runProviderCell(
       if (Number.isNaN(s.recall)) {
         // Empty gold set — harness bug in query derivation, not a miss.
         cell.query_errors++;
-        acc.error(probeId(q), 'harness', `cell ${name} query ${q.id}: empty relevant set`);
+        perQuery.push(recordQueryFailure(acc, name, q, k, 'harness', `cell ${name} query ${q.id}: empty relevant set`, results.map(r => r.slug), ms));
         continue;
       }
       acc.score(probeId(q), s.recall);
+      perQuery.push(queryEvidence(name, q, k, s.page_ids, ms, s));
       cell.queries_scored++;
       recalls.push(s.recall);
       rrs.push(s.rr);
@@ -404,7 +458,8 @@ export async function runProviderCell(
     if (cell.query_errors > 0 && cell.invalid_reasons.length === 0) {
       cell.invalid_reasons.push(`${cell.query_errors} query error(s): ${cell.degraded_queries} degraded-to-keyword, rest thrown`);
     }
-    cell.valid = cell.query_errors === 0 && cell.queries_scored === queries.length;
+    // A cell with zero queries measured nothing (audit A-24: CAT18_LIMIT_PAGES=30 left every cell valid with null recall).
+    cell.valid = queries.length > 0 && cell.query_errors === 0 && cell.queries_scored === queries.length;
     return cell;
   } finally {
     await engine.disconnect();
@@ -474,7 +529,7 @@ function isolateGbrainHome(prefix: string): string {
   mkdirSync(home, { recursive: true });
   // The embedding-column registry reads file-plane config FIRST and falls
   // back to gateway state; without isolation the user's ~/.gbrain pin would
-  // override the per-cell gateway setup and mis-resolve Voyage/ZE columns.
+  // override the per-cell gateway setup and mis-resolve embedding columns.
   process.env.GBRAIN_HOME = home;
   return home;
 }
@@ -485,7 +540,7 @@ export function optionsFromEnv(argv: string[] = process.argv.slice(2)): Cat18Opt
     stubEmbed: argv.includes('--stub-embed') || process.env.CAT18_STUB_EMBED === '1',
     allowSkip: argv.includes('--allow-skip') || process.env.BRAINBENCH_ALLOW_SKIP === '1',
     limitPages: process.env.CAT18_LIMIT_PAGES ? parseInt(process.env.CAT18_LIMIT_PAGES, 10) : undefined,
-    minRecall: process.env.CAT18_MIN_RECALL ? parseFloat(process.env.CAT18_MIN_RECALL) : undefined,
+    minRecall: gateFromEnv('CAT18_MIN_RECALL'),
   };
 }
 
@@ -558,13 +613,14 @@ export async function runCat18(options: Cat18Options = {}): Promise<Cat18RunResu
         log(`[cat18]   ${name}: valid=${cell.valid} MRR=${cell.mrr?.toFixed(3) ?? 'n/a'} R@${K}=${cell.recall_at_10 !== null ? (cell.recall_at_10 * 100).toFixed(1) + '%' : 'n/a'} errors=${cell.query_errors} coverage=${cell.chunks_embedded}/${cell.chunks_total}\n`);
       } catch (e: any) {
         // Cell-level crash (engine/schema/config) — our bug, typed harness.
-        for (const q of queries) acc.error(`${name}:${q.id}`, 'harness', `cell ${name} crashed: ${e?.message ?? e}`);
+        const perQuery = queries.map(q => recordQueryFailure(acc, name, q, K, 'harness', `cell ${name} crashed: ${e?.message ?? e}`));
         cells.push({
           cell: name, embedder: providerConfig(name).embedder, dim: providerConfig(name).dim,
           ingest_ok: 0, ingest_fail: 0, first_ingest_error: null,
           pages_total: 0, pages_embedded: 0, chunks_total: 0, chunks_embedded: 0,
           embedding_column: null,
           queries_total: queries.length, queries_scored: 0, query_errors: queries.length,
+          per_query: perQuery,
           degraded_queries: 0, rerank_scored_queries: 0,
           mrr: null, recall_at_10: null, top1_hit_rate: null,
           mean_query_ms: null, p50_query_ms: null, embed_ingest_ms: 0,
@@ -590,6 +646,7 @@ export async function runCat18(options: Cat18Options = {}): Promise<Cat18RunResu
   const publishable = summary.publishable
     && !options.stubEmbed
     && !options.limitPages
+    && minRecall === DEFAULT_MIN_RECALL
     && validCells.length === providers.length;
 
   const resolvedConfig: Record<string, unknown> = {
@@ -675,7 +732,7 @@ if (import.meta.main) {
         finished_at: new Date().toISOString(),
       });
     } catch { /* receipt write failed too — exit code carries the failure */ }
-    process.stderr.write(`[cat18] FATAL: ${e?.stack ?? e}\n`);
+    process.stderr.write(`[cat18] FATAL: ${e?.message ?? e}\n${e?.stack ?? ''}\n`);
     process.exit(1);
   }
 }

@@ -1,0 +1,179 @@
+{
+  "skill": "briefing",
+  "seed": 30012,
+  "knobs": {
+    "seed": 30001,
+    "chain_depth": {
+      "min": 4,
+      "max": 5
+    },
+    "lookalike_pairs": {
+      "companies": 20,
+      "people": 24
+    },
+    "distractor_count": 6
+  },
+  "candidates": {
+    "renewal-pending": 37,
+    "changed-companies": 40,
+    "lookalike-attendee": 56,
+    "unknown-attendee": 56,
+    "meetings-3-4": 80,
+    "meetings-5-6": 40
+  },
+  "dropped_by_oracle": 6,
+  "dropped_by_solvability": 0,
+  "dropped_by_degenerate": 0,
+  "dropped": [
+    {
+      "family": "renewal-pending",
+      "anchor": "cal:b005",
+      "reason": "the subjects share no span of days"
+    },
+    {
+      "family": "renewal-pending",
+      "anchor": "cal:b006@2026-06-05",
+      "reason": "accounts/kelmoor-supply has no term with more than one value to ask on 2026-06-05"
+    },
+    {
+      "family": "renewal-pending",
+      "anchor": "cal:b006@2026-06-19",
+      "reason": "accounts/kelmoor-supply has no term with more than one value to ask on 2026-06-19"
+    },
+    {
+      "family": "renewal-pending",
+      "anchor": "cal:b006@2026-06-22",
+      "reason": "accounts/kelmoor-supply has no term with more than one value to ask on 2026-06-22"
+    },
+    {
+      "family": "renewal-pending",
+      "anchor": "cal:b006@2026-06-24",
+      "reason": "accounts/kelmoor-supply has no term with more than one value to ask on 2026-06-24"
+    },
+    {
+      "family": "lookalike-attendee",
+      "anchor": "cal:b024@2026-01-29",
+      "reason": "accounts/elmmere-building-supply has no term with more than one value to ask on 2026-01-29"
+    }
+  ],
+  "capacity": [
+    {
+      "family": "meetings-3-4",
+      "held_out": false,
+      "candidates": 80,
+      "confirmed": 80,
+      "quota": {
+        "train": 10,
+        "sel": 10,
+        "gate": 8,
+        "test": 20
+      },
+      "placed": {
+        "train": 10,
+        "sel": 10,
+        "gate": 8,
+        "test": 20
+      },
+      "short": 0
+    },
+    {
+      "family": "unknown-attendee",
+      "held_out": false,
+      "candidates": 56,
+      "confirmed": 56,
+      "quota": {
+        "train": 7,
+        "sel": 7,
+        "gate": 5,
+        "test": 14
+      },
+      "placed": {
+        "train": 7,
+        "sel": 7,
+        "gate": 5,
+        "test": 14
+      },
+      "short": 0
+    },
+    {
+      "family": "lookalike-attendee",
+      "held_out": false,
+      "candidates": 56,
+      "confirmed": 55,
+      "quota": {
+        "train": 7,
+        "sel": 7,
+        "gate": 5,
+        "test": 14
+      },
+      "placed": {
+        "train": 7,
+        "sel": 7,
+        "gate": 5,
+        "test": 14
+      },
+      "short": 0
+    },
+    {
+      "family": "changed-companies",
+      "held_out": true,
+      "candidates": 40,
+      "confirmed": 40,
+      "quota": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "placed": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "short": 0
+    },
+    {
+      "family": "renewal-pending",
+      "held_out": true,
+      "candidates": 37,
+      "confirmed": 32,
+      "quota": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "placed": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "short": 0
+    },
+    {
+      "family": "meetings-5-6",
+      "held_out": true,
+      "candidates": 40,
+      "confirmed": 40,
+      "quota": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "placed": {
+        "train": 0,
+        "sel": 0,
+        "gate": 6,
+        "test": 16
+      },
+      "short": 0
+    }
+  ],
+  "groups": 75,
+  "largest_group": 3,
+  "unused_candidates": 123,
+  "assembly_attempt": 0
+}

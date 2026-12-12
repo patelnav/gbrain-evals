@@ -32,11 +32,19 @@
  * cats26-29-05).
  *
  * ── Verdict (real + failable) ────────────────────────────────────────
- * pass — every probe scored with zero sut errors AND the wave does not
+ * pass — every probe scored with zero sut errors, the wave does not
  *        regress the baseline on either aggregate (top-1 hit-rate delta >= 0
- *        AND mean nDCG@10 delta >= 0).
- * fail — any probe errored, nothing scored, or the signals regressed an
- *        aggregate. Exit code is non-zero unless verdict === 'pass'.
+ *        AND mean nDCG@10 delta >= 0), AND at least one probe improved
+ *        (nDCG@10 up or top-1 flipped to the gold page). Before 0.10.1 a
+ *        no-op signal stage passed (audit B-27-01).
+ * fail — any probe errored, nothing scored, the signals regressed an
+ *        aggregate, or nothing improved. Exit code is non-zero unless
+ *        verdict === 'pass'.
+ * Every run uses the hash embedding stub, so no receipt is publishable.
+ * Each probe also records `signals_changed_ranking`: whether the wave's
+ * ranked slugs or scores differ from the baseline's at all. gbrain does not
+ * pass its graph-signal counters (adjacency_fires and so on) out through
+ * hybridSearch, so this is the observable evidence that the stage acted.
  *
  * Per-probe flow:
  *   1. Seed a federated PGLite brain with the probe's pages distributed
@@ -46,25 +54,31 @@
  *   4. Emit shared receipt + per-family scorecard.
  *
  * Run (no API keys needed):
- *   bun eval/runner/cat27-graph-signals.ts
+ *   bun eval/runner/cat27-graph-signals.ts [--gbrain <checkout>[@ref]] [--pg-url <admin url>]
  *   CAT27_PROBES=adjacency-hub-acme-ai bun eval/runner/cat27-graph-signals.ts
+ *
+ * Engine (gbrain RUST_ENGINE.md gate E3): GBRAIN_EVAL_ENGINE=pglite|postgres|rust opens each probe brain through
+ * eval-engine.ts's openGateEngine, and every gbrain module comes from the build --gbrain names. Sources and link rows
+ * go through gbrain's typed addSource and addLink on every engine. Unset, it is the pinned gbrain's in-memory PGLite,
+ * as before.
  */
 
 import { writeFileSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
-import { PGLiteEngine } from 'gbrain/pglite-engine';
-import { importFromContent } from 'gbrain/import-file';
-import { extractEntityRefs } from 'gbrain/link-extraction';
-import { hybridSearch } from 'gbrain/search/hybrid';
+import type * as ImportFile from 'gbrain/import-file';
+import type * as LinkExtraction from 'gbrain/link-extraction';
+import type * as Hybrid from 'gbrain/search/hybrid';
+import type * as Gateway from 'gbrain/ai/gateway';
+import { assertEmbedded } from './import-embedded.ts';
+import { importGbrain } from './gbrain-under-test.ts';
 import {
-  configureGateway,
-  getEmbeddingDimensions,
-  __setEmbedTransportForTests,
-} from 'gbrain/ai/gateway';
+  EvalEngineUnavailable, gateReceiptPath, gateRunnerContext, gateRunnerReceiptFields, openGateEngine, preflightGateEngine, refuseEvalEngine,
+  type GateRunnerContext,
+} from './eval-engine.ts';
 import { uniqueInOrder, ndcgAtK } from './metrics.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
-import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt } from './receipt.ts';
+import { writeReceipt, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt, noModelSpend } from './receipt.ts';
 import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-version.ts';
 
 export const CAT27_CATEGORY = 'cat27-graph-signals';
@@ -73,8 +87,8 @@ export const CAT27_CATEGORY = 'cat27-graph-signals';
  * WS5 pin — applied via engine.setConfig BEFORE ingest in every probe brain
  * and echoed into the receipt's resolved_config. Both A/B cells share these;
  * only graph_signals differs. Never rely on mode defaults: gbrain's
- * 'balanced' bundle silently enables the zerank-2 reranker when
- * ZEROENTROPY_API_KEY is set, plus relational retrieval (autocut is off in
+ * 'balanced' bundle can enable reranking with an ambient provider key,
+ * plus relational retrieval (autocut is off in
  * balanced since v0.48.4.0 but stays pinned so older pins read the same) —
  * any of which would confound a graph-signal-only A/B. The metadata boost
  * gate is pinned to `always`: under the v0.48.4.0 default (`lexical`) the
@@ -115,13 +129,34 @@ export function hashEmbedVector(text: string, dim: number): number[] {
   return v.map(x => x / norm);
 }
 
+/** The gbrain modules Cat 27 runs, loaded from the build under test. */
+export interface Cat27Gbrain {
+  importFromContent: typeof ImportFile.importFromContent;
+  extractEntityRefs: typeof LinkExtraction.extractEntityRefs;
+  hybridSearch: typeof Hybrid.hybridSearch;
+  gateway: typeof Gateway;
+  addSource: (engine: any, opts: { id: string; name?: string; federated?: boolean | null }) => Promise<unknown>;
+}
+
+export async function loadCat27Gbrain(ctx: GateRunnerContext): Promise<Cat27Gbrain> {
+  const [{ importFromContent }, { extractEntityRefs }, { hybridSearch }, gateway, { addSource }] = await Promise.all([
+    importGbrain<typeof ImportFile>(ctx.gut, 'src/core/import-file.ts'),
+    importGbrain<typeof LinkExtraction>(ctx.gut, 'src/core/link-extraction.ts'),
+    importGbrain<typeof Hybrid>(ctx.gut, 'src/core/search/hybrid.ts'),
+    importGbrain<typeof Gateway>(ctx.gut, 'src/core/ai/gateway.ts'),
+    importGbrain<Pick<Cat27Gbrain, 'addSource'>>(ctx.gut, 'src/core/sources-ops.ts'),
+  ]);
+  return { importFromContent, extractEntityRefs, hybridSearch, gateway, addSource };
+}
+
 /**
- * Install the deterministic hash-embed transport + dummy provider key.
- * Model construction requires a non-empty OPENAI_API_KEY even when the
- * transport is stubbed, so we set a dummy when the env has none — no real
- * key is ever required or used.
+ * Install the deterministic hash-embed transport + dummy provider key on the
+ * build's gateway. Model construction requires a non-empty OPENAI_API_KEY
+ * even when the transport is stubbed, so we set a dummy when the env has
+ * none — no real key is ever required or used.
  */
-export function installStubEmbed(failOn?: (text: string) => boolean): void {
+export function installStubEmbed(gateway: typeof Gateway, failOn?: (text: string) => boolean): void {
+  const { configureGateway, getEmbeddingDimensions, __setEmbedTransportForTests } = gateway;
   if (!process.env.OPENAI_API_KEY) process.env.OPENAI_API_KEY = 'dummy-stub-embed';
   configureGateway({
     embedding_model: 'openai:text-embedding-3-large',
@@ -164,8 +199,12 @@ export interface Probe {
 //
 // Design discipline: the GOLD page must NOT contain the literal query
 // keywords. If it did, keyword + title matching alone would win and the
-// signal's contribution would be invisible. Every probe is designed so
-// the baseline picks the WRONG page, and the signal flips the ranking.
+// signal's contribution would be invisible. The probes were meant to make
+// the baseline pick the wrong page, but at gbrain master only some do: the
+// adjacency-close baseline already ranks the gold first, and on the
+// adjacency-hub probe the hub never enters the candidate pool, so there is
+// nothing for the boost to lift (audit B-27-01). Page titles are derived
+// from slugs, not from the `title` field below.
 export const PROBES: Probe[] = [
   // ── adjacency: hub page surfaces because peer pages linking to it dominate ─
   {
@@ -281,20 +320,19 @@ export interface ProbeResult {
   ndcg10_baseline: number;
   ndcg10_with_signals: number;
   ndcg_delta: number;
+  /** Wave ranking (slugs or scores) differs from the baseline's. */
+  signals_changed_ranking?: boolean;
 }
 
-async function ensureSource(engine: any, source_id: string): Promise<void> {
+async function ensureSource(gb: Cat27Gbrain, engine: any, source_id: string): Promise<void> {
   if (source_id === 'default') return;
-  // Sources schema: id TEXT PK, name TEXT, config JSONB. The 'default' row
-  // is seeded by initSchema; everything else we register here so per-source
-  // page writes don't FK-fail on `pages.source_id`.
-  await engine.executeRaw(
-    `INSERT INTO sources (id, name, config) VALUES ($1, $1, '{"federated": true}'::jsonb) ON CONFLICT (id) DO NOTHING`,
-    [source_id],
-  );
+  // The 'default' source is seeded with the schema; everything else we
+  // register here, federated, so per-source page writes don't FK-fail on
+  // `pages.source_id` and unscoped search spans every source.
+  await gb.addSource(engine, { id: source_id, name: source_id, federated: true });
 }
 
-async function seedBrain(engine: any, probe: Probe, log: (s: string) => void): Promise<void> {
+async function seedBrain(gb: Cat27Gbrain, engine: any, probe: Probe, log: (s: string) => void): Promise<void> {
   await engine.setConfig('auto_link', 'true');
   // WS5: pin search mode + reranker + confounding knobs BEFORE ingest.
   for (const [key, value] of Object.entries(PINNED_CONFIG)) {
@@ -303,55 +341,40 @@ async function seedBrain(engine: any, probe: Probe, log: (s: string) => void): P
 
   // Pre-register every non-default source so per-source page writes don't FK-fail.
   const sources = new Set(probe.pages.map(p => p.source_id));
-  for (const s of sources) await ensureSource(engine, s);
+  for (const s of sources) await ensureSource(gb, engine, s);
 
   // Seed pages. importFromContent populates chunks + embeddings (through the
   // stubbed transport). Session-demote uses `sessionPrefix(slug)` to detect
   // chat sessions from slug shape (`chat/2026-04-15-alpha/...`).
   for (const p of probe.pages) {
-    await importFromContent(engine, p.slug, `${p.body}\n`, { sourceId: p.source_id });
+    assertEmbedded(await gb.importFromContent(engine, p.slug, `${p.body}\n`, { sourceId: p.source_id }), p.slug);
   }
 
   // Populate the links graph directly from `[[wiki/...]]` refs.
   // importFromContent does NOT fire auto-link (only the put_page op handler
-  // does); we insert the rows applyGraphSignals' SQL reads.
+  // does); we write the rows applyGraphSignals reads through addLink. A ref
+  // resolves to the probe page with that slug, in whichever source holds it.
   for (const p of probe.pages) {
-    const refs = extractEntityRefs(p.body);
-    if (refs.length === 0) continue;
-    const fromRows = await engine.executeRaw(
-      `SELECT id FROM pages WHERE slug = $1 AND source_id = $2 LIMIT 1`,
-      [p.slug, p.source_id],
-    ) as any[];
-    if (!fromRows[0]) continue;
-    const fromId = fromRows[0].id;
-    for (const ref of refs) {
-      const toRows = await engine.executeRaw(
-        `SELECT id FROM pages WHERE slug = $1 LIMIT 1`,
-        [ref.slug],
-      ) as any[];
-      if (!toRows[0]) continue;
-      const toId = toRows[0].id;
-      if (toId === fromId) continue;
-      await engine.executeRaw(
-        `INSERT INTO links (from_page_id, to_page_id, link_type, link_source) VALUES ($1, $2, 'mentions', 'markdown') ON CONFLICT DO NOTHING`,
-        [fromId, toId],
-      );
+    for (const ref of gb.extractEntityRefs(p.body)) {
+      const to = probe.pages.find(q => q.slug === ref.slug);
+      if (!to || (to.slug === p.slug && to.source_id === p.source_id)) continue;
+      await engine.addLink(p.slug, to.slug, '', 'mentions', 'markdown', undefined, undefined, { fromSourceId: p.source_id, toSourceId: to.source_id });
     }
   }
 
-  const linkCount = await engine.executeRaw(`SELECT COUNT(*)::int AS n FROM links`, []) as any[];
-  const pageCount = await engine.executeRaw(`SELECT COUNT(*)::int AS n FROM pages`, []) as any[];
-  log(`[cat27]   seeded ${pageCount[0]?.n ?? 0} pages, ${linkCount[0]?.n ?? 0} links\n`);
+  const stats = await engine.getStats();
+  log(`[cat27]   seeded ${stats.page_count} pages, ${stats.link_count} links\n`);
 }
 
-async function runProbe(probe: Probe, log: (s: string) => void): Promise<ProbeResult> {
+async function runProbe(ctx: GateRunnerContext, gb: Cat27Gbrain, probe: Probe, log: (s: string) => void): Promise<ProbeResult> {
+  const { hybridSearch } = gb;
   const origLog = console.log;
   console.log = () => {}; // initSchema/import are chatty
-  const engine: any = new PGLiteEngine();
+  let scratch: Awaited<ReturnType<typeof openGateEngine>> | undefined;
   try {
-    await engine.connect({});
-    await engine.initSchema();
-    await seedBrain(engine, probe, log);
+    scratch = await openGateEngine(ctx, 'cat27');
+    const engine: any = scratch.engine;
+    await seedBrain(gb, engine, probe, log);
 
     // BASELINE: graph_signals off
     await engine.setConfig('search.graph_signals', 'false');
@@ -383,12 +406,13 @@ async function runProbe(probe: Probe, log: (s: string) => void): Promise<ProbeRe
       ndcg10_baseline: base.ndcg10,
       ndcg10_with_signals: withSignals.ndcg10,
       ndcg_delta: withSignals.ndcg10 - base.ndcg10,
+      signals_changed_ranking: JSON.stringify(baseline.map((r: any) => [r.slug, r.score])) !== JSON.stringify(wave.map((r: any) => [r.slug, r.score])),
     };
   } finally {
     console.log = origLog;
     // Disconnect even when seed/search throws — a leaked in-process PGLite
     // holds its whole in-memory database for the rest of the run (cats26-29-06).
-    try { await engine.disconnect(); } catch { /* already dead */ }
+    try { await scratch?.close(); } catch { /* already dead */ }
   }
 }
 
@@ -414,7 +438,14 @@ export interface Cat27Aggregate {
   probes_improved: number;
   probes_unchanged: number;
   probes_regressed: number;
+  /** Probes whose wave ranking or scores differ from the baseline's. */
+  probes_ranking_changed: number;
   by_family: FamilyBreakdown[];
+}
+
+/** A probe improved when nDCG@10 rose or top-1 flipped from a miss to the gold page. */
+function improved(p: ProbeResult): boolean {
+  return p.ndcg_delta > 0 || (!p.top1_correct_baseline && p.top1_correct_with_signals);
 }
 
 export function aggregate(probes: ProbeResult[]): Cat27Aggregate {
@@ -448,30 +479,34 @@ export function aggregate(probes: ProbeResult[]): Cat27Aggregate {
     mean_ndcg10_baseline: ndcgBase,
     mean_ndcg10_with_signals: ndcgWave,
     mean_ndcg10_delta: ndcgWave - ndcgBase,
-    probes_improved: probes.filter(p => p.ndcg_delta > 0).length,
+    probes_improved: probes.filter(improved).length,
     probes_unchanged: probes.filter(p => p.ndcg_delta === 0).length,
     probes_regressed: probes.filter(p => p.ndcg_delta < 0).length,
+    probes_ranking_changed: probes.filter(p => p.signals_changed_ranking === true).length,
     by_family: byFamily,
   };
 }
 
 /**
- * The gate. pass = every probe scored with no sut errors AND the wave does
- * not regress either aggregate. A run where graph signals HURT retrieval, or
- * where any probe crashed the engine, fails — this is a real, failable gate
- * (the pre-audit version always exited 0, even on an empty scorecard).
+ * The gate. pass = every probe scored with no sut errors, the wave does not
+ * regress either aggregate, and at least one probe improved. A run where
+ * graph signals HURT retrieval, did nothing at all (audit B-27-01), or where
+ * any probe crashed the engine, fails.
  */
 export function computeVerdict(agg: Cat27Aggregate, sutErrors: number, nExpected: number): 'pass' | 'fail' {
   if (agg.n_probes === 0 || agg.n_probes < nExpected) return 'fail';
   if (sutErrors > 0) return 'fail';
   if (agg.top1_hit_rate_delta < 0) return 'fail';
   if (agg.mean_ndcg10_delta < 0) return 'fail';
+  if (agg.probes_improved === 0) return 'fail';
   return 'pass';
 }
 
 // ─── Entry point ───────────────────────────────────────────────────────
 
 export interface Cat27Options {
+  /** gbrain build and engine (gateRunnerContext). Defaults to the pinned gbrain's in-memory PGLite. */
+  ctx?: GateRunnerContext;
   probes?: Probe[];
   reportsDir?: string;
   quiet?: boolean;
@@ -489,8 +524,9 @@ export interface Cat27RunResult {
 export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResult> {
   const startedAt = new Date().toISOString();
   const log = options.quiet ? (_: string) => {} : (s: string) => process.stderr.write(s);
+  const ctx = options.ctx ?? gateRunnerContext([], {});
   const reportsDir = options.reportsDir ?? join(process.cwd(), 'eval/reports');
-  const receiptFile = receiptPath(CAT27_CATEGORY, reportsDir);
+  const receiptFile = gateReceiptPath(ctx, CAT27_CATEGORY, reportsDir);
 
   // Isolate GBRAIN_HOME so a user's file-plane config can't override the
   // gateway embedding setup.
@@ -498,7 +534,8 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
   mkdirSync(home, { recursive: true });
   process.env.GBRAIN_HOME = home;
 
-  installStubEmbed(options.stubFailOn);
+  const gb = await loadCat27Gbrain(ctx);
+  installStubEmbed(gb.gateway, options.stubFailOn);
 
   const onlyId = process.env.CAT27_PROBES;
   const subset = options.probes ?? (onlyId ? PROBES.filter(p => p.id === onlyId) : PROBES);
@@ -512,7 +549,7 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
     for (const probe of subset) {
       log(`[cat27] running ${probe.id} (${probe.family})...\n`);
       try {
-        const r = await runProbe(probe, log);
+        const r = await runProbe(ctx, gb, probe, log);
         results.push(r);
         acc.score(probe.id, r.ndcg10_with_signals);
         const arrow = r.ndcg_delta > 0 ? '↑' : r.ndcg_delta < 0 ? '↓' : '·';
@@ -528,7 +565,7 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
       }
     }
   } finally {
-    __setEmbedTransportForTests(null);
+    gb.gateway.__setEmbedTransportForTests(null);
   }
 
   const agg = aggregate(results);
@@ -537,6 +574,7 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
   const verdict = computeVerdict(agg, sutErrors, subset.length);
 
   const receipt: Receipt = {
+    ...noModelSpend('hash embedding stub: no model and no paid request'),
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: CAT27_CATEGORY,
@@ -546,13 +584,16 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
     n_scored: summary.n_scored,
     completion_rate: summary.completion_rate,
     errors: summary.errors,
-    publishable: summary.publishable && !options.stubFailOn && subset.length === PROBES.length,
-    gbrain_version: gbrainVersionResolved(),
+    // Always a hash-embedding run: a regression gate, never a publishable result.
+    publishable: false,
+    gbrain_version: ctx.gut.overlay ? ctx.gut.version : gbrainVersionResolved(),
     gbrain_pin: gbrainPin(),
+    ...gateRunnerReceiptFields(ctx),
     resolved_config: {
       ...PINNED_CONFIG,
       embed_transport: 'stubbed-hash',
       ab_toggle: 'search.graph_signals + SearchOpts.graph_signals (false → true)',
+      gate: 'no aggregate regression and at least one improved probe',
     },
     started_at: startedAt,
     finished_at: new Date().toISOString(),
@@ -564,7 +605,7 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
   writeReceipt(receiptFile, receipt);
 
   // Dated human-readable scorecard (legacy location, same payload).
-  const outDir = join(reportsDir, CAT27_CATEGORY);
+  const outDir = dirname(receiptFile);
   mkdirSync(outDir, { recursive: true });
   const outFile = join(outDir, `${new Date().toISOString().slice(0, 10)}-cat27.json`);
   writeFileSync(outFile, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
@@ -577,6 +618,7 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
     log(`[cat27]   ${f.family.padEnd(14)} top1 ${f.top1_hits_baseline}/${f.n_probes} → ${f.top1_hits_with_signals}/${f.n_probes}  nDCG ${(f.mean_ndcg10_baseline * 100).toFixed(1)}% → ${(f.mean_ndcg10_with_signals * 100).toFixed(1)}%\n`);
   }
   log(`[cat27]   probes ↑/·/↓:   ${agg.probes_improved}/${agg.probes_unchanged}/${agg.probes_regressed}\n`);
+  log(`[cat27]   ranking changed: ${agg.probes_ranking_changed}/${agg.n_probes}\n`);
   log(`[cat27]   verdict:        ${verdict} (run_invalid=${summary.run_invalid})\n`);
   log(`[cat27]   receipt:        ${receiptFile}\n`);
 
@@ -585,14 +627,20 @@ export async function runCat27(options: Cat27Options = {}): Promise<Cat27RunResu
 }
 
 if (import.meta.main) {
+  let ctx: GateRunnerContext | undefined;
   try {
-    const result = await runCat27();
+    ctx = gateRunnerContext(process.argv);
+    try { await preflightGateEngine(ctx); } catch (e) {
+      if (e instanceof EvalEngineUnavailable) refuseEvalEngine(e, 'Cat 27 graph signals');
+      throw e;
+    }
+    const result = await runCat27({ ctx });
     process.exit(result.exitCode);
   } catch (e: any) {
     // Crash backstop: write an error receipt so the aggregator never
     // mistakes a dead run for a missing one.
     try {
-      writeReceipt(receiptPath(CAT27_CATEGORY), {
+      writeReceipt(gateReceiptPath(ctx ?? { requested: null }, CAT27_CATEGORY), {
         schema_version: RECEIPT_SCHEMA_VERSION,
         benchmark_version: BENCHMARK_VERSION,
         category: CAT27_CATEGORY,
@@ -602,13 +650,14 @@ if (import.meta.main) {
         completion_rate: 0,
         errors: [{ probe_id: 'preflight', origin: 'harness', message: String(e?.message ?? e).slice(0, 500) }],
         publishable: false,
-        gbrain_version: gbrainVersionResolved(),
+        gbrain_version: ctx?.gut.overlay ? ctx.gut.version : gbrainVersionResolved(),
         gbrain_pin: gbrainPin(),
+        ...(ctx ? gateRunnerReceiptFields(ctx) : {}),
         started_at: new Date().toISOString(),
         finished_at: new Date().toISOString(),
       });
     } catch { /* receipt write failed too — exit code carries the failure */ }
-    process.stderr.write(`[cat27] FATAL: ${e?.stack ?? e}\n`);
+    process.stderr.write(`[cat27] FATAL: ${e?.message ?? e}\n${e?.stack ?? ''}\n`);
     process.exit(1);
   }
 }

@@ -10,6 +10,7 @@ import { describe, test, expect } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { execFileSync } from 'node:child_process';
 import {
   BENCHMARK_VERSION,
   RECEIPT_SCHEMA_VERSION,
@@ -17,6 +18,13 @@ import {
   writeReceipt,
   loadReceipt,
   receiptPath,
+  deriveAccounting,
+  latencySummary,
+  productIdentity,
+  sourceTreeIdentity,
+  sourceTreeScheme,
+  upgradeReceipt,
+  validateStoredReceipt,
   type Receipt,
 } from '../../eval/runner/receipt.ts';
 import { ProbeAccounting } from '../../eval/runner/probe-accounting.ts';
@@ -83,7 +91,8 @@ describe('writeReceipt / loadReceipt', () => {
       const receipt = makeReceipt();
       writeReceipt(path, receipt);
       const loaded = loadReceipt(path);
-      expect(loaded).toEqual(receipt);
+      expect(loaded.runtime_env).toBeDefined();
+      expect(loaded).toEqual(upgradeReceipt({ ...receipt, runtime_env: loaded.runtime_env }));
       expect(existsSync(`${path}.tmp-${process.pid}`)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -192,5 +201,168 @@ describe('ProbeAccounting — WS0 scoring policy', () => {
     acc.score('p1', 1);
     const s = acc.summary();
     expect(s.completion_rate).toBeCloseTo(0.25, 6);
+  });
+});
+
+describe('receipt schema v2', () => {
+  test('writeReceipt stores the executed source tree and loaded gbrain identity', () => {
+    const upgraded = upgradeReceipt(makeReceipt());
+    expect(upgraded.schema_version).toBe(2);
+    const tree = upgraded.execution!.source_tree;
+    expect(tree.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(tree.files).toBeGreaterThan(100);
+    expect(typeof tree.dirty).toBe('boolean');
+    const product = upgraded.execution!.product;
+    expect(product.package).toBe('gbrain');
+    expect(product.declared_pin).toBe(JSON.parse(readFileSync('package.json', 'utf8')).dependencies.gbrain);
+    expect(product.declared_sha).toMatch(/^[a-f0-9]{40}$/);
+    expect(product.package_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(validateStoredReceipt(upgraded)).toEqual([]);
+    expect(upgradeReceipt(upgraded)).toEqual(upgraded);
+  });
+
+  test('new receipts record the git-index-blob-v1 scheme; a legacy receipt without one still validates and loads', () => {
+    const fresh = upgradeReceipt(makeReceipt()).execution!.source_tree;
+    expect(fresh.scheme).toBe('git-index-blob-v1');
+    expect(sourceTreeScheme(fresh)).toBe('git-index-blob-v1');
+    const upgraded = upgradeReceipt(makeReceipt());
+    const legacy: Receipt = { ...upgraded, execution: { ...upgraded.execution!, source_tree: { sha256: 'a'.repeat(64), files: 12, git_head: 'b'.repeat(40), dirty: false } } };
+    expect(validateStoredReceipt(legacy)).toEqual([]);
+    expect(sourceTreeScheme(legacy.execution!.source_tree)).toBe('legacy-full-read');
+    const dir = mkdtempSync(join(tmpdir(), 'receipt-legacy-'));
+    try {
+      const path = join(dir, 'receipt.json');
+      writeFileSync(path, JSON.stringify(legacy));
+      const loaded = loadReceipt(path);
+      expect(loaded).toEqual(legacy);
+      expect(sourceTreeScheme(loaded.execution!.source_tree)).toBe('legacy-full-read');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+    const unknown = { ...legacy, execution: { ...legacy.execution!, source_tree: { ...legacy.execution!.source_tree, scheme: 'other' } } };
+    expect(validateStoredReceipt(unknown)).toContain('v2 execution.source_tree.scheme must be git-index-blob-v1 or absent (legacy full read)');
+  });
+
+  test('the source-tree hash covers uncommitted edits', () => {
+    const root = mkdtempSync(join(tmpdir(), 'receipt-tree-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      writeFileSync(join(root, 'a.ts'), 'one');
+      execFileSync('git', ['-C', root, 'add', '.']);
+      execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x']);
+      const clean = sourceTreeIdentity(root);
+      expect(clean.dirty).toBe(false);
+      writeFileSync(join(root, 'a.ts'), 'two');
+      writeFileSync(join(root, 'b.ts'), 'new');
+      const other = mkdtempSync(join(tmpdir(), 'receipt-tree-copy-'));
+      execFileSync('cp', ['-r', `${root}/.`, other]);
+      const dirty = sourceTreeIdentity(other);
+      expect(dirty.dirty).toBe(true);
+      expect(dirty.files).toBe(2);
+      expect(dirty.sha256).not.toBe(clean.sha256);
+      expect(dirty.git_head).toBe(clean.git_head);
+      rmSync(other, { recursive: true, force: true });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('outside a git checkout the tree is reported unhashed, not faked', () => {
+    const root = mkdtempSync(join(tmpdir(), 'receipt-nogit-'));
+    try {
+      const tree = sourceTreeIdentity(root);
+      expect(tree.sha256).toBeNull();
+      expect(tree.error).toContain('not a git checkout');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('a touched but unchanged file keeps the hash, and a content edit changes it', () => {
+    const root = mkdtempSync(join(tmpdir(), 'receipt-touch-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      writeFileSync(join(root, 'a.ts'), 'one');
+      execFileSync('git', ['-C', root, 'add', '.']);
+      execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x']);
+      const clean = sourceTreeIdentity(root);
+      const touched = mkdtempSync(join(tmpdir(), 'receipt-touch-copy-'));
+      execFileSync('cp', ['-r', `${root}/.`, touched]);
+      execFileSync('touch', [join(touched, 'a.ts')]);
+      expect(sourceTreeIdentity(touched)).toEqual(clean);
+      const edited = mkdtempSync(join(tmpdir(), 'receipt-touch-edit-'));
+      execFileSync('cp', ['-r', `${root}/.`, edited]);
+      writeFileSync(join(edited, 'a.ts'), 'onf');
+      expect(sourceTreeIdentity(edited).sha256).not.toBe(clean.sha256);
+      rmSync(touched, { recursive: true, force: true });
+      rmSync(edited, { recursive: true, force: true });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('a failed git call is reported and not cached', () => {
+    const root = mkdtempSync(join(tmpdir(), 'receipt-gitfail-'));
+    const bin = mkdtempSync(join(tmpdir(), 'receipt-gitfail-bin-'));
+    const path = process.env.PATH;
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      writeFileSync(join(root, 'a.ts'), 'one');
+      execFileSync('git', ['-C', root, 'add', '.']);
+      execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x']);
+      writeFileSync(join(bin, 'fail-status'), '');
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" status "*) [ -e ${JSON.stringify(join(bin, 'fail-status'))} ] && exit 1;; esac\nexec ${JSON.stringify(Bun.which('git'))} "$@"\n`, { mode: 0o755 });
+      process.env.PATH = `${bin}:${path}`;
+      const failed = sourceTreeIdentity(root);
+      expect([failed.sha256, failed.dirty]).toEqual([null, null]);
+      expect(failed.error).toContain('status unreadable');
+      rmSync(join(bin, 'fail-status'));
+      const retried = sourceTreeIdentity(root);
+      expect(retried.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(retried.dirty).toBe(false);
+    } finally {
+      process.env.PATH = path;
+      rmSync(root, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test('a cue receipt records the gbrain-cues package', () => {
+    expect(productIdentity('gbrain-cues').declared_sha).toBe('939232f1746381b4e932d620d6c709e29198f14c');
+    expect(upgradeReceipt(makeReceipt({ product_package: 'gbrain-cues' })).execution!.product.package).toBe('gbrain-cues');
+  });
+
+  test('errors stay separate from misses in derived accounting', () => {
+    const accounting = deriveAccounting({ n_total: 10, n_scored: 7, errors: [
+      { probe_id: 'q1', origin: 'dependency', message: 'x' }, { probe_id: 'q1', origin: 'judge', message: 'y' },
+      { probe_id: 'q2', origin: 'harness', message: 'z' },
+    ] });
+    expect(accounting).toEqual({ planned: 10, attempted: 9, scored: 7, errors: 2, misses: null, source: 'derived' });
+    const bad = upgradeReceipt(makeReceipt({ accounting: { planned: 10, attempted: 10, scored: 9, errors: 2, misses: null, source: 'runner' } }));
+    expect(validateStoredReceipt(bad)).toContain('v2 accounting: scored + errors exceeds attempted');
+    const tooManyMisses = upgradeReceipt(makeReceipt({ accounting: { planned: 10, attempted: 10, scored: 10, errors: 0, misses: 11, source: 'runner' } }));
+    expect(validateStoredReceipt(tooManyMisses)).toContain('v2 accounting: misses exceed scored');
+  });
+
+  test('cost, latency and delivered tokens are null until measured, and validated when present', () => {
+    const upgraded = upgradeReceipt(makeReceipt());
+    expect([upgraded.cost, upgraded.latency_ms, upgraded.delivered_tokens]).toEqual([null, null, null]);
+    expect(latencySummary([], 'x')).toBeNull();
+    expect(latencySummary([5, 1, 3, 2, 4], 'per-query search')).toEqual({ p50: 3, p95: 5, n: 5, basis: 'per-query search' });
+    const measured = upgradeReceipt(makeReceipt({ cost: { usd: 0.25, input_tokens: 1000, output_tokens: 50, basis: 'provider usage' },
+      latency_ms: { p50: 10, p95: 40, n: 20, basis: 'per-query search' }, delivered_tokens: { tokens: 1000, basis: 'provider-reported input tokens' } }));
+    expect(validateStoredReceipt(measured)).toEqual([]);
+    expect(validateStoredReceipt({ ...measured, latency_ms: { p50: 50, p95: 40, n: 2, basis: 'x' } })).toContain('v2 latency_ms must be null or {p50 <= p95, n, basis}');
+  });
+
+  test('legacy v1 receipts stay readable', () => {
+    const v1 = { ...makeReceipt(), schema_version: 1 };
+    expect(validateStoredReceipt(v1)).toEqual([]);
+  });
+});
+
+describe('ProbeAccounting merge (N9 seed workers)', () => {
+  test('absorbing per-seed state equals recording everything in one accounting', () => {
+    const one = new ProbeAccounting(4);
+    one.score('1:q:off', 1); one.error('1:q:on', 'sut', 'boom'); one.score('2:q:off', 0.5); one.error('2:q:on', 'harness', 'down');
+    const a = new ProbeAccounting(2); a.score('1:q:off', 1); a.error('1:q:on', 'sut', 'boom');
+    const b = new ProbeAccounting(2); b.score('2:q:off', 0.5); b.error('2:q:on', 'harness', 'down');
+    const merged = new ProbeAccounting(4);
+    merged.absorb(JSON.parse(JSON.stringify(a.toJSON())));
+    merged.absorb(JSON.parse(JSON.stringify(b.toJSON())));
+    expect(merged.summary()).toEqual(one.summary());
+    expect(merged.scoredValues()).toEqual(one.scoredValues());
   });
 });
