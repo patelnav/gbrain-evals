@@ -45,6 +45,7 @@
     "eval:generate-transcript-distill": "bun eval/generators/transcript-distill-gen.ts",
     "eval:generate-transcript-distill:dry": "bun eval/generators/transcript-distill-gen.ts --dry-run",
     "eval:contextual-synopsis": "bun eval/runner/benchrouter-contextual-synopsis.ts --benchrouter",
+    "eval:contextual-synopsis:offline": "bun eval/runner/benchrouter-contextual-synopsis.ts --offline",
     "benchrouter:eval": "node .benchrouter/bootstrap.mjs run",
     "benchrouter:calibrate": "node .benchrouter/bootstrap.mjs calibrate",
     "benchrouter:capture": "node .benchrouter/bootstrap.mjs capture",

@@ -35,8 +35,13 @@ export function pilotIds(m: DecisionManifest): string[] {
 
 export interface ClusterMap { schema: 'gbrain-evals/evidence-delivery-clusters/v1'; dataset_sha256: string; rule: string; clusters: Record<string, string> }
 
-/** Union-find over shared gold evidence sessions; a cluster is named by its smallest question id. */
 export function buildClusterMap(questions: LmeQuestion[], datasetSha: string): ClusterMap {
+  const clusters = evidenceClusters(questions);
+  return { schema: 'gbrain-evals/evidence-delivery-clusters/v1', dataset_sha256: datasetSha, rule: 'questions whose gold evidence sessions overlap form one cluster; named by the smallest member id', clusters };
+}
+
+/** Group questions that share labelled evidence, directly or through another question. */
+export function evidenceClusters(questions: readonly Pick<LmeQuestion, 'question_id' | 'answer_session_ids'>[]): Record<string, string> {
   const parent = new Map<string, string>();
   const find = (x: string): string => {
     let r = x;
@@ -63,8 +68,7 @@ export function buildClusterMap(questions: LmeQuestion[], datasetSha: string): C
     const name = [...ids].sort()[0];
     for (const id of ids) clusters[id] = name;
   }
-  const sorted = Object.fromEntries(Object.keys(clusters).sort().map(k => [k, clusters[k]]));
-  return { schema: 'gbrain-evals/evidence-delivery-clusters/v1', dataset_sha256: datasetSha, rule: 'questions whose gold evidence sessions overlap form one cluster; named by the smallest member id', clusters: sorted };
+  return Object.fromEntries(Object.keys(clusters).sort().map(k => [k, clusters[k]]));
 }
 
 export function loadClusterMap(path = CLUSTER_MAP_PATH): Record<string, string> {

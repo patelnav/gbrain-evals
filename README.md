@@ -165,6 +165,11 @@ run writes `eval/reports/multi-adapter/receipt.json`):
   done (0.1s).
 ```
 
+This fork also includes a [contextual synopsis evaluator](docs/contextual-retrieval-evaluator.md).
+From this checkout, run `bun run eval:contextual-synopsis:offline` to search a fictional inbox
+without API keys. It checks 93 questions and reports how often the top five pages include
+every source needed to spot a conflict.
+
 Validate committed corpora, links, and scripted agent replays (all keyless):
 
 ```sh
@@ -208,6 +213,11 @@ Garry Tan runs Y Combinator.
 [Disclosures](docs/disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-12: Add the offline inbox check
+
+The quick start links to this fork's [keyword control](docs/contextual-retrieval-evaluator.md#commands)
+for checking retrieval and scoring before a model comparison.
 
 ### 2026-12-11: Refresh Row 6 (LoCoMo10) with counted v0.60.835.0 Step A and 12k balanced-budget results
 

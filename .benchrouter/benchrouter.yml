@@ -29,7 +29,7 @@ routes:
       mode: repository_executable
       api_family: "anthropic_messages"
       runtime: "bun"
-      runtime_version: "1.3.10"
+      runtime_version: "1.4.4"
       lockfile: "bun.lock"
       result_path: ".benchrouter/executable-result.json"
       primary_metric: "recall_at_5"
@@ -42,10 +42,15 @@ routes:
         - eval/runner/benchrouter-contextual-synopsis.ts
         - --benchrouter
       input_refs:
+        - package.json
+        - patches/postgres@3.4.9.patch
+        - .benchrouter/contextual-synopsis-eval-pack.json
         - eval/runner/benchrouter-contextual-synopsis.ts
         - eval/runner/amara-life-pages.ts
+        - eval/runner/evidence-delivery/data.ts
+        - eval/runner/gbrain-version.ts
         - eval/runner/metrics.ts
-        - eval/runner/types.ts
+        - eval/runner/stats/paired.ts
         - eval/data/amara-life-v1/corpus-manifest.json
         - eval/data/amara-life-v1/calendar.ics
         - eval/data/amara-life-v1/doc/cap-table-q1.md

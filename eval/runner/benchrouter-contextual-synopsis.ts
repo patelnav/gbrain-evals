@@ -37,6 +37,7 @@
  *
  * Run:
  *   bun eval/runner/benchrouter-contextual-synopsis.ts --validate
+ *   bun eval/runner/benchrouter-contextual-synopsis.ts --offline
  *   bun eval/runner/benchrouter-contextual-synopsis.ts --modes none,title
  *   bun eval/runner/benchrouter-contextual-synopsis.ts --benchrouter
  *   bun eval/runner/benchrouter-contextual-synopsis.ts --corpus cat26
@@ -49,10 +50,13 @@ import { PGLiteEngine } from 'gbrain/pglite-engine';
 import { importFromContent } from 'gbrain/import-file';
 import { configureGateway } from 'gbrain/ai/gateway';
 import { hybridSearch } from 'gbrain/search/hybrid';
+import type { HybridSearchMeta } from 'gbrain/types';
 import { reembedPageWithContextualRetrieval } from '../../node_modules/gbrain/src/core/contextual-retrieval-service.ts';
 import { loadSearchModeConfig, resolveSearchMode } from '../../node_modules/gbrain/src/core/search/mode.ts';
-import { recallAtK, type RankedDoc } from './types.ts';
-import { recallAllAtK } from './metrics.ts';
+import { recallAtK, recallAllAtK, reciprocalRank, uniqueInOrder } from './metrics.ts';
+import { gbrainVersion, gbrainPin, gbrainInstallTag } from './gbrain-version.ts';
+import { evidenceClusters } from './evidence-delivery/data.ts';
+import { clusteredPairedDelta, pairObservations } from './stats/paired.ts';
 import { AMARA_LIFE_MANIFEST, amaraLifeSourceFiles, loadAmaraLifePages } from './amara-life-pages.ts';
 
 const CAT26_CORPUS_PATH = 'eval/data/cat26-contextual-retrieval/corpus.json';
@@ -151,6 +155,8 @@ interface QueriesFile {
 
 interface EvalPack {
   mode: string;
+  workflow: string;
+  runtime_version: string;
   id?: string;
   primary_metric: string;
   result_path: string;
@@ -163,7 +169,7 @@ interface EvalPack {
   result_schema?: string;
 }
 
-type Mode = 'none' | 'title' | 'per_chunk_synopsis';
+type Mode = 'none' | 'title' | 'per_chunk_synopsis' | 'keyword';
 
 interface QueryResult {
   id: string;
@@ -187,27 +193,31 @@ interface ModeResult {
   mean_mrr: number;
   /** Mean Recall@5 over the questions of each kind (amara-life-v1). */
   recall_at_5_by_kind: Record<string, number>;
+  recall_all_at_5_by_kind: Record<string, number>;
 }
 
 interface Receipt {
-  schema_version: 2;
+  schema_version: 3;
   cat: 'contextual-synopsis';
   corpus: CorpusId;
   gbrain_version: string;
+  gbrain_pin: string;
+  gbrain_install_tag: string | null;
   timestamp: string;
   corpus_pages: number;
   queries: number;
-  embedding_model: string;
-  embedding_dimensions: number;
-  synopsis_model: string;
+  embedding_model: string | null;
+  embedding_dimensions: number | null;
+  synopsis_model: string | null;
   modes: ModeResult[];
-  best_mode: Mode;
-  title_vs_none_delta_mrr: number;
-  synopsis_vs_title_delta_mrr: number;
-  none_vs_title_delta_at_5: number;
-  none_vs_synopsis_delta_at_5: number;
-  none_vs_title_delta_at_10: number;
-  none_vs_synopsis_delta_at_10: number;
+  best_mode: Mode | 'tie' | null;
+  title_vs_none_delta_mrr: number | null;
+  synopsis_vs_title_delta_mrr: number | null;
+  none_vs_title_delta_at_5: number | null;
+  none_vs_synopsis_delta_at_5: number | null;
+  none_vs_title_delta_at_10: number | null;
+  none_vs_synopsis_delta_at_10: number | null;
+  synopsis_vs_title_at_5: ReturnType<typeof compareRecall> | null;
 }
 
 interface BenchRouterExecutableResult {
@@ -230,7 +240,7 @@ interface FixtureStats {
   perPageChunks: Record<string, number>;
 }
 
-function parseArgs(argv: string[]): ParsedArgs {
+export function parseArgs(argv: string[]): ParsedArgs {
   const out: ParsedArgs = {
     help: false,
     validate: false,
@@ -238,20 +248,34 @@ function parseArgs(argv: string[]): ParsedArgs {
     corpus: 'amara-life-v1',
     modes: ['none', 'title', 'per_chunk_synopsis'],
   };
+  let offline = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (['--modes', '--corpus', '--result-path'].includes(arg) &&
+        (!argv[i + 1]?.trim() || argv[i + 1].startsWith('-'))) {
+      throw new Error(`${arg} requires a value`);
+    }
     if (arg === '--help' || arg === '-h') out.help = true;
     else if (arg === '--validate') out.validate = true;
+    else if (arg === '--offline') offline = true;
     else if (arg === '--benchrouter') out.benchrouter = true;
     else if (arg === '--corpus') out.corpus = argv[++i] as CorpusId;
     else if (arg === '--modes') out.modes = argv[++i].split(',').map(s => s.trim()) as Mode[];
     else if (arg === '--result-path') out.resultPath = argv[++i];
+    else throw new Error(`unknown argument: ${arg}`);
   }
   if (process.env.BENCHROUTER_EXEC_RESULT_PATH) {
     out.benchrouter = true;
     out.resultPath = process.env.BENCHROUTER_EXEC_RESULT_PATH;
-    out.modes = ['per_chunk_synopsis'];
   }
+  if (offline && (out.benchrouter || argv.includes('--modes') || argv.includes('--result-path'))) {
+    throw new Error('--offline runs only the local keyword control. Remove --modes and BenchRouter options.');
+  }
+  if (out.benchrouter && argv.includes('--modes')) throw new Error('--benchrouter fixes the modes. Remove --modes.');
+  if (out.resultPath && !out.benchrouter) throw new Error('--result-path requires --benchrouter');
+  validateModeList(out.modes);
+  if (offline) out.modes = ['keyword'];
+  else if (out.benchrouter) out.modes = ['title', 'per_chunk_synopsis'];
   return out;
 }
 
@@ -259,11 +283,12 @@ function printHelp(): void {
   process.stderr.write(
     'contextual-synopsis — fixed-corpus contextual retrieval benchmark\n\n' +
     'Usage:\n' +
-    '  bun eval/runner/benchrouter-contextual-synopsis.ts [--validate] [--corpus amara-life-v1|cat26]\n' +
+    '  bun eval/runner/benchrouter-contextual-synopsis.ts [--validate|--offline] [--corpus amara-life-v1|cat26]\n' +
     '  bun eval/runner/benchrouter-contextual-synopsis.ts --benchrouter [--result-path PATH]\n' +
     '  bun eval/runner/benchrouter-contextual-synopsis.ts --modes none,title\n\n' +
     'Flags:\n' +
     '  --validate       Check corpus, queries, labels, eval-pack, and chunk invariants (no network)\n' +
+    '  --offline        Score all questions with keyword search only (no model calls)\n' +
     '  --benchrouter    BenchRouter repository_executable mode on amara-life-v1\n' +
     '                   (title baseline + synopsis candidate)\n' +
     '  --corpus         amara-life-v1 (default) or cat26 (earlier 15-page fixture)\n' +
@@ -358,8 +383,6 @@ function normalizeAnthropicBaseUrl(raw: string): string {
   return /\/v1$/.test(trimmed) ? trimmed : `${trimmed}/v1`;
 }
 
-let benchRouterRoutingInstalled = false;
-
 /**
  * Configure native Anthropic routing for the repository executable. The kit
  * exposes the server-issued model-call token as an environment value. The
@@ -367,14 +390,10 @@ let benchRouterRoutingInstalled = false;
  * attribution without a client-side fetch or response-header shim.
  */
 export function installBenchRouterSynopsisRouting(): void {
-  if (benchRouterRoutingInstalled) return;
-
   const evalBaseRaw = process.env.BENCHROUTER_EVAL_BASE_URL?.trim();
   if (!evalBaseRaw) {
     throw new Error('BENCHROUTER_EVAL_BASE_URL is required in --benchrouter mode');
   }
-  const evalBaseUrl = normalizeAnthropicBaseUrl(evalBaseRaw);
-  process.env.ANTHROPIC_BASE_URL = evalBaseUrl;
   const evalToken = process.env.BENCHROUTER_API_KEY?.trim();
   // RUN-001 / AUTH-010: the runtime injects an opaque item call token.
   // The server validates its authority; the evaluator only requires presence.
@@ -383,8 +402,8 @@ export function installBenchRouterSynopsisRouting(): void {
       'BenchRouter mode requires the runtime-issued call token in BENCHROUTER_API_KEY',
     );
   }
+  process.env.ANTHROPIC_BASE_URL = normalizeAnthropicBaseUrl(evalBaseRaw);
   process.env.ANTHROPIC_API_KEY = evalToken;
-  benchRouterRoutingInstalled = true;
 }
 
 /**
@@ -406,21 +425,6 @@ function configureEmbeddingGateway(): void {
   });
 }
 
-function toRankedDocs(results: Array<{ slug: string; score?: number }>): RankedDoc[] {
-  const seen = new Set<string>();
-  const docs: RankedDoc[] = [];
-  for (const result of results) {
-    if (seen.has(result.slug)) continue;
-    seen.add(result.slug);
-    docs.push({
-      page_id: result.slug,
-      score: typeof result.score === 'number' ? result.score : 0,
-      rank: docs.length + 1,
-    });
-  }
-  return docs;
-}
-
 async function importFixturePages(
   engine: PGLiteEngine,
   pages: CorpusPage[],
@@ -439,9 +443,12 @@ async function importFixturePages(
     if (!storedPage) {
       throw new Error(`fixture import did not persist page ${page.slug}`);
     }
-    const chunks = await engine.getChunks(page.slug, { sourceId: 'default' });
+    const chunks = await engine.getChunks(page.slug, { sourceId: 'default', includeEmbedding: !opts.noEmbed });
     if (chunks.length === 0) {
       throw new Error(`fixture import produced no chunks for ${page.slug}`);
+    }
+    if (!opts.noEmbed && chunks.some(chunk => chunk.embedding?.length !== EMBEDDING_DIM)) {
+      throw new Error(`incomplete embeddings for ${page.slug} in none mode`);
     }
     perPageChunks[page.slug] = chunks.length;
     totalChunks += chunks.length;
@@ -508,6 +515,9 @@ function validateQueries(fixture: LoadedFixture): void {
     if (!Array.isArray(q.relevant_slugs) || q.relevant_slugs.length === 0) {
       throw new Error(`query ${q.id} requires at least one relevant_slug`);
     }
+    if (new Set(q.relevant_slugs).size !== q.relevant_slugs.length) {
+      throw new Error(`query ${q.id} repeats a relevant slug`);
+    }
     for (const slug of q.relevant_slugs) {
       if (!slugs.has(slug)) {
         throw new Error(`query ${q.id} references unknown slug: ${slug}`);
@@ -545,11 +555,17 @@ function validateEvidenceLabels(q: QuerySpec, pages: CorpusPage[]): void {
       `unlabelled matches [${unlabelled.join(', ')}], labels without evidence [${unsupported.join(', ')}]`,
     );
   }
+  if (q.kind === 'conflicting_sources' && gold.size < 2) {
+    throw new Error(`query ${q.id} must label at least two conflicting sources`);
+  }
 }
 
 function validateFixtureInvariants(fixture: LoadedFixture, stats: FixtureStats): void {
   const { pages, queries } = fixture;
   const limits = LIMITS[fixture.corpus];
+  if (fixture.corpus === 'amara-life-v1' && stats.totalChunks !== pages.length) {
+    throw new Error(`amara-life-v1 requires one chunk per page, got ${stats.totalChunks} chunks for ${pages.length} pages`);
+  }
   if (pages.length < limits.minPages) {
     throw new Error(`corpus must have at least ${limits.minPages} pages (got ${pages.length})`);
   }
@@ -710,6 +726,7 @@ export function validateStaticInputs(
   pack: EvalPack,
   fixture: LoadedFixture,
   benchrouter: boolean,
+  usesSynopsis = true,
 ): void {
   for (const ref of pack.input_refs) readFileSync(ref, 'utf8');
   for (const ref of pack.acceptance_refs) readFileSync(ref, 'utf8');
@@ -729,7 +746,7 @@ export function validateStaticInputs(
     }
   }
   validateQueries(fixture);
-  validateSynopsisModelRouting(benchrouter);
+  if (usesSynopsis) validateSynopsisModelRouting(benchrouter);
 }
 
 /** Chunk measurement plus the invariants and call budget that depend on it. */
@@ -744,19 +761,11 @@ export async function validateChunkBudget(pack: EvalPack, fixture: LoadedFixture
   return stats;
 }
 
-async function validateFixedInputs(
-  pack: EvalPack,
-  fixture: LoadedFixture,
-  benchrouter: boolean,
-): Promise<FixtureStats> {
-  validateStaticInputs(pack, fixture, benchrouter);
-  return validateChunkBudget(pack, fixture);
-}
-
 async function applyContextualReembed(
   engine: PGLiteEngine,
   pages: CorpusPage[],
-  mode: Mode,
+  stats: FixtureStats,
+  mode: 'title' | 'per_chunk_synopsis',
   synopsisModel: string,
   benchrouter: boolean,
 ): Promise<void> {
@@ -786,8 +795,11 @@ async function applyContextualReembed(
         `(${synopsisFailureDetail(page.slug, result.fallback_kind)})`,
       );
     }
-    if (benchrouter && result.kind !== 'success') {
-      throw new Error(`unexpected synopsis result for ${page.slug}: ${result.kind}`);
+    if (result.kind === 'skipped') {
+      throw new Error(`${mode} skipped ${page.slug}: ${result.reason}`);
+    }
+    if (result.mode_applied !== mode || result.chunks_embedded !== stats.perPageChunks[page.slug]) {
+      throw new Error(`${page.slug}: expected ${mode} for ${stats.perPageChunks[page.slug]} chunks, got ${result.mode_applied} for ${result.chunks_embedded}`);
     }
   }
 }
@@ -796,23 +808,65 @@ function mean(values: number[]): number {
   return values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
 }
 
-function reciprocalRank(docs: RankedDoc[], relevant: Set<string>): number {
-  const rank = docs.findIndex((doc) => relevant.has(doc.page_id));
-  return rank < 0 ? 0 : 1 / (rank + 1);
+/** Several chunks from one page occupy just one rank, even at the cutoff. */
+export function scoreQuery(q: QuerySpec, slugs: string[]): QueryResult {
+  const ids = uniqueInOrder(slugs).slice(0, 10);
+  const rel = new Set(q.relevant_slugs);
+  return {
+    id: q.id,
+    ...(q.kind ? { kind: q.kind } : {}),
+    relevant_slugs: q.relevant_slugs,
+    top_10: ids,
+    recall_at_1: recallAtK(ids, rel, 1),
+    recall_at_5: recallAtK(ids, rel, 5),
+    recall_at_10: recallAtK(ids, rel, 10),
+    recall_all_at_5: recallAllAtK(ids, rel, 5),
+    mrr: reciprocalRank(ids, rel),
+  };
 }
 
-async function runMode(
+/** Pair by id. Resample questions sharing a labelled page together. */
+export function compareRecall(baseline: QueryResult[], candidate: QueryResult[]) {
+  const clusters = evidenceClusters(baseline.map(row => ({
+    question_id: row.id, answer_session_ids: row.relevant_slugs,
+  })));
+  const observe = (row: QueryResult) => ({
+    id: row.id, cluster: clusters[row.id], value: row.recall_at_5, eligible: true,
+  });
+  const { pairs } = pairObservations(baseline.map(observe), candidate.map(observe));
+  const { delta, ci95, n_clusters } = clusteredPairedDelta(pairs, { seed: 20261212, draws: 10_000 });
+  return {
+    mean_delta: delta,
+    ci95,
+    n_clusters,
+    improved: pairs.filter(p => p.b > p.a).length,
+    tied: pairs.filter(p => p.b === p.a).length,
+    regressed: pairs.filter(p => p.b < p.a).length,
+  };
+}
+
+/** Check the returned metadata after search. gbrain swallows errors inside onMeta. */
+export function checkSearch(id: string, mode: Mode, meta: HybridSearchMeta | undefined): void {
+  if (!meta) throw new Error(`${id}: missing search metadata`);
+  const failed = meta.degraded?.filter(d => d.stage !== 'keyword_zero' && d.stage !== 'keyword_relaxed_carried');
+  if (failed?.length) throw new Error(`${id}: degraded search: ${failed.map(d => d.stage).join(', ')}`);
+  if (meta.vector_enabled !== (mode !== 'keyword') || meta.expansion_applied || meta.rerank ||
+      meta.cache?.status === 'hit' || meta.mode !== 'balanced') {
+    throw new Error(`${id}: unexpected search settings for ${mode}, vector_enabled=${meta.vector_enabled}`);
+  }
+}
+
+export async function runMode(
   mode: Mode,
-  pages: CorpusPage[],
-  queries: QuerySpec[],
+  fixture: LoadedFixture,
   benchrouter: boolean,
 ): Promise<ModeResult> {
-  configureEmbeddingGateway();
-  if (benchrouter) {
-    installBenchRouterSynopsisRouting();
-  }
+  const { pages, queries } = fixture;
+  const keywordOnly = mode === 'keyword';
+  if (keywordOnly) configureGateway({ env: {} });
+  else configureEmbeddingGateway();
 
-  const engine = new PGLiteEngine() as PGLiteEngine;
+  const engine = new PGLiteEngine();
   const origLog = console.log;
   try {
     await engine.connect({});
@@ -827,24 +881,29 @@ async function runMode(
     await engine.setConfig('search.reranker.enabled', 'false');
     await engine.setConfig('search.expansion', 'false');
     await engine.setConfig('search.cache.enabled', 'false');
-    await engine.setConfig('search.contextual_retrieval', mode);
+    const contextualMode = keywordOnly ? 'none' : mode;
+    await engine.setConfig('search.contextual_retrieval', contextualMode);
 
     const resolved = resolveSearchMode(await loadSearchModeConfig(engine));
-    if (resolved.contextual_retrieval !== mode) {
+    if (resolved.contextual_retrieval !== contextualMode || resolved.contextual_retrieval_disabled) {
       throw new Error(
-        `requested contextual_retrieval=${mode} but gbrain resolved ${resolved.contextual_retrieval}`,
+        `requested contextual_retrieval=${contextualMode} but gbrain resolved ${resolved.contextual_retrieval}`,
       );
     }
-    if (resolved.reranker_enabled || resolved.expansion) {
+    if (resolved.resolved_mode !== 'balanced' || resolved.reranker_enabled || resolved.expansion ||
+        resolved.cache_enabled || resolved.cross_modal_llm_intent) {
       throw new Error(
-        `retrieval pins were not applied: reranker=${resolved.reranker_enabled} expansion=${resolved.expansion}`,
+        `unexpected search settings: mode=${resolved.resolved_mode} reranker=${resolved.reranker_enabled} ` +
+        `expansion=${resolved.expansion} cache=${resolved.cache_enabled} cross_modal_llm_intent=${resolved.cross_modal_llm_intent}`,
       );
     }
-    await importFixturePages(engine, pages, { noEmbed: mode !== 'none' });
-    if (mode !== 'none') {
+    const stats = await importFixturePages(engine, pages, { noEmbed: mode !== 'none' });
+    validateFixtureInvariants(fixture, stats);
+    if (mode === 'title' || mode === 'per_chunk_synopsis') {
       await applyContextualReembed(
         engine,
         pages,
+        stats,
         mode,
         resolveSynopsisModel(benchrouter),
         benchrouter,
@@ -853,26 +912,22 @@ async function runMode(
 
     const perQuery: QueryResult[] = [];
     for (const q of queries) {
-      const results = await hybridSearch(engine, q.query, { limit: 30 } as any);
-      const docs = toRankedDocs(results as Array<{ slug: string; score?: number }>).slice(0, 10);
-      const ids = docs.map(doc => doc.page_id);
-      const rel = new Set(q.relevant_slugs);
-      perQuery.push({
-        id: q.id,
-        ...(q.kind ? { kind: q.kind } : {}),
-        relevant_slugs: q.relevant_slugs,
-        top_10: ids,
-        recall_at_1: recallAtK(docs, rel, 1),
-        recall_at_5: recallAtK(docs, rel, 5),
-        recall_at_10: recallAtK(docs, rel, 10),
-        recall_all_at_5: recallAllAtK(ids, rel, 5),
-        mrr: reciprocalRank(docs, rel),
+      let meta: HybridSearchMeta | undefined;
+      const results = await hybridSearch(engine, q.query, {
+        limit: 30,
+        decide: { off: true, keywordOnly },
+        onMeta: value => { meta = value; },
       });
+      checkSearch(q.id, mode, meta);
+      perQuery.push(scoreQuery(q, results.map(r => r.slug)));
     }
 
     const byKind: Record<string, number> = {};
+    const allByKind: Record<string, number> = {};
     for (const kind of new Set(perQuery.flatMap(r => (r.kind ? [r.kind] : [])))) {
-      byKind[kind] = mean(perQuery.filter(r => r.kind === kind).map(r => r.recall_at_5));
+      const rows = perQuery.filter(r => r.kind === kind);
+      byKind[kind] = mean(rows.map(r => r.recall_at_5));
+      allByKind[kind] = mean(rows.map(r => r.recall_all_at_5));
     }
     return {
       mode,
@@ -883,6 +938,7 @@ async function runMode(
       mean_recall_all_at_5: mean(perQuery.map(r => r.recall_all_at_5)),
       mean_mrr: mean(perQuery.map(r => r.mrr)),
       recall_at_5_by_kind: byKind,
+      recall_all_at_5_by_kind: allByKind,
     };
   } finally {
     console.log = origLog;
@@ -914,9 +970,11 @@ function writeBenchRouterResult(
   };
   for (const [kind, value] of Object.entries(synopsis.recall_at_5_by_kind)) {
     metrics[`candidate_recall_at_5_${kind}`] = value;
+    metrics[`candidate_recall_all_at_5_${kind}`] = synopsis.recall_all_at_5_by_kind[kind];
   }
   for (const [kind, value] of Object.entries(baseline.recall_at_5_by_kind)) {
     metrics[`baseline_recall_at_5_${kind}`] = value;
+    metrics[`baseline_recall_all_at_5_${kind}`] = baseline.recall_all_at_5_by_kind[kind];
   }
   const payload: BenchRouterExecutableResult = {
     schema_version: 'benchrouter.executable_result.v1',
@@ -926,12 +984,17 @@ function writeBenchRouterResult(
     },
     metrics,
   };
+  const paired = compareRecall(baseline.per_query, synopsis.per_query);
   writeFileSync(resultPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  const lift = synopsis.mean_recall_at_5 - baseline.mean_recall_at_5;
   process.stderr.write(`[contextual-synopsis] benchrouter result: ${resultPath}\n`);
   process.stderr.write(`[contextual-synopsis]   candidate_recall_at_5=${pct(synopsis.mean_recall_at_5)}\n`);
   process.stderr.write(`[contextual-synopsis]   baseline_recall_at_5=${pct(baseline.mean_recall_at_5)}\n`);
-  process.stderr.write(`[contextual-synopsis]   signed_recall_at_5_lift=${(lift * 100).toFixed(1)} points\n`);
+  process.stderr.write(`[contextual-synopsis]   signed_recall_at_5_lift=${(paired.mean_delta * 100).toFixed(1)} points\n`);
+  process.stderr.write(`[contextual-synopsis]   improved=${paired.improved} tied=${paired.tied} regressed=${paired.regressed}\n`);
+  if (paired.ci95) {
+    const points = paired.ci95.map(x => (x * 100).toFixed(1));
+    process.stderr.write(`[contextual-synopsis]   paired 95% interval=[${points.join(', ')}] points (${paired.n_clusters} evidence groups)\n`);
+  }
   process.stderr.write(`[contextual-synopsis]   candidate_recall_all_at_5=${pct(synopsis.mean_recall_all_at_5)}\n`);
   process.stderr.write(`[contextual-synopsis]   candidate_mrr=${pct(synopsis.mean_mrr)}\n`);
 }
@@ -960,37 +1023,32 @@ async function main(): Promise<void> {
   const fixture = loadFixture(args.corpus);
   const { pages, queries } = fixture;
   const pack = loadEvalPack();
-  validateModeList(args.modes);
+  const { modes } = args;
+  const offline = modes[0] === 'keyword';
+  const usesSynopsis = modes.includes('per_chunk_synopsis');
+  validateStaticInputs(pack, fixture, args.benchrouter, usesSynopsis);
   const tag = `[contextual-synopsis:${fixture.corpus}]`;
 
   if (args.validate) {
-    const stats = await validateFixedInputs(pack, fixture, args.benchrouter);
+    const stats = await validateChunkBudget(pack, fixture);
     const goldPages = new Set(queries.flatMap(q => q.relevant_slugs));
     process.stderr.write(`${tag} validate ok\n`);
     process.stderr.write(`${tag}   corpus pages: ${pages.length}\n`);
     process.stderr.write(`${tag}   queries: ${queries.length} (${goldPages.size} unique gold pages)\n`);
     process.stderr.write(`${tag}   total chunks: ${stats.totalChunks}\n`);
     process.stderr.write(`${tag}   modes: ${args.modes.join(',')}\n`);
-    process.stderr.write(`${tag}   expected synopsis calls: ${stats.totalChunks}\n`);
+    process.stderr.write(`${tag}   expected synopsis calls: ${usesSynopsis ? stats.totalChunks : 0}\n`);
     process.stderr.write(`${tag}   eval-pack max_model_calls: ${pack.max_model_calls}\n`);
-    process.stderr.write(`${tag}   synopsis model: ${resolveSynopsisModel(args.benchrouter)}\n`);
+    if (usesSynopsis) process.stderr.write(`${tag}   synopsis model: ${resolveSynopsisModel(args.benchrouter)}\n`);
     process.stderr.write(`${tag}   eval-pack: ${EVAL_PACK_PATH}\n`);
     process.stderr.write(`${tag}   primary_metric: ${pack.primary_metric}\n`);
     return;
   }
 
-  const fixtureStats = await measureFixtureChunks(pages);
-  validateQueries(fixture);
-  validateFixtureInvariants(fixture, fixtureStats);
-  if (fixtureStats.totalChunks > pack.max_model_calls) {
-    throw new Error(
-      `fixture needs ${fixtureStats.totalChunks} synopsis calls but eval-pack max_model_calls is ${pack.max_model_calls}`,
-    );
-  }
-
-  const modes = args.benchrouter
-    ? (['title', 'per_chunk_synopsis'] as Mode[])
-    : args.modes;
+  // Check the runtime token and chunk budget before spending on the baseline.
+  if (args.benchrouter) installBenchRouterSynopsisRouting();
+  if (usesSynopsis) await validateChunkBudget(pack, fixture);
+  process.stderr.write(`${tag} gbrain=${gbrainVersion()} pin=${gbrainPin()} installed=${gbrainInstallTag() ?? 'untagged'}\n`);
   process.stderr.write(
     `${tag} testing ${pages.length} pages × ${queries.length} queries × ${modes.length} mode(s)...\n`,
   );
@@ -999,8 +1057,15 @@ async function main(): Promise<void> {
   for (const mode of modes) {
     const started = Date.now();
     process.stderr.write(`${tag}   mode=${mode}...\n`);
-    const r = await runMode(mode, pages, queries, args.benchrouter && mode === 'per_chunk_synopsis');
+    const r = await runMode(mode, fixture, args.benchrouter && mode === 'per_chunk_synopsis');
     results.push(r);
+    const conflicts = r.per_query.filter(row => row.kind === 'conflicting_sources');
+    if (conflicts.length) {
+      const any = conflicts.filter(row => row.recall_at_5 > 0).length;
+      const all = conflicts.filter(row => row.recall_all_at_5 === 1).length;
+      const allTen = conflicts.filter(row => row.recall_at_10 === 1).length;
+      process.stderr.write(`${tag}   ${conflicts.length} conflicts: any@5=${any} all@5=${all} all@10=${allTen}\n`);
+    }
     process.stderr.write(
       `${tag}   mode=${mode} R@5=${pct(r.mean_recall_at_5)} ` +
       `R-all@5=${pct(r.mean_recall_all_at_5)} ` +
@@ -1023,38 +1088,35 @@ async function main(): Promise<void> {
     return;
   }
 
-  let gbrainVersion = 'unknown';
-  try {
-    const pkg = await import('gbrain/package.json' as any);
-    gbrainVersion = (pkg as any).default?.version ?? (pkg as any).version ?? 'unknown';
-  } catch { /* best-effort */ }
-
-  const bestMode = results.reduce((a, b) =>
-    a.mean_recall_at_5 >= b.mean_recall_at_5 ? a : b,
-  ).mode;
+  const highest = Math.max(...results.map(r => r.mean_recall_at_5));
+  const best = results.filter(r => r.mean_recall_at_5 === highest);
+  const bestMode = results.length < 2 ? null : best.length > 1 ? 'tie' : best[0].mode;
   const noneR = results.find(r => r.mode === 'none');
   const titleR = results.find(r => r.mode === 'title');
   const synR = results.find(r => r.mode === 'per_chunk_synopsis');
 
   const receipt: Receipt = {
-    schema_version: 2,
+    schema_version: 3,
     cat: 'contextual-synopsis',
     corpus: fixture.corpus,
-    gbrain_version: gbrainVersion,
+    gbrain_version: gbrainVersion(),
+    gbrain_pin: gbrainPin(),
+    gbrain_install_tag: gbrainInstallTag(),
     timestamp: new Date().toISOString(),
     corpus_pages: pages.length,
     queries: queries.length,
-    embedding_model: EMBEDDING_MODEL,
-    embedding_dimensions: EMBEDDING_DIM,
-    synopsis_model: resolveSynopsisModel(false),
+    embedding_model: offline ? null : EMBEDDING_MODEL,
+    embedding_dimensions: offline ? null : EMBEDDING_DIM,
+    synopsis_model: synR ? resolveSynopsisModel(false) : null,
     modes: results,
     best_mode: bestMode,
-    title_vs_none_delta_mrr: (titleR?.mean_mrr ?? 0) - (noneR?.mean_mrr ?? 0),
-    synopsis_vs_title_delta_mrr: (synR?.mean_mrr ?? 0) - (titleR?.mean_mrr ?? 0),
-    none_vs_title_delta_at_5: (titleR?.mean_recall_at_5 ?? 0) - (noneR?.mean_recall_at_5 ?? 0),
-    none_vs_synopsis_delta_at_5: (synR?.mean_recall_at_5 ?? 0) - (noneR?.mean_recall_at_5 ?? 0),
-    none_vs_title_delta_at_10: (titleR?.mean_recall_at_10 ?? 0) - (noneR?.mean_recall_at_10 ?? 0),
-    none_vs_synopsis_delta_at_10: (synR?.mean_recall_at_10 ?? 0) - (noneR?.mean_recall_at_10 ?? 0),
+    title_vs_none_delta_mrr: titleR && noneR ? titleR.mean_mrr - noneR.mean_mrr : null,
+    synopsis_vs_title_delta_mrr: synR && titleR ? synR.mean_mrr - titleR.mean_mrr : null,
+    none_vs_title_delta_at_5: titleR && noneR ? titleR.mean_recall_at_5 - noneR.mean_recall_at_5 : null,
+    none_vs_synopsis_delta_at_5: synR && noneR ? synR.mean_recall_at_5 - noneR.mean_recall_at_5 : null,
+    none_vs_title_delta_at_10: titleR && noneR ? titleR.mean_recall_at_10 - noneR.mean_recall_at_10 : null,
+    none_vs_synopsis_delta_at_10: synR && noneR ? synR.mean_recall_at_10 - noneR.mean_recall_at_10 : null,
+    synopsis_vs_title_at_5: synR && titleR ? compareRecall(titleR.per_query, synR.per_query) : null,
   };
 
   const outDir = join(process.cwd(), 'eval/reports/contextual-synopsis');
@@ -1074,11 +1136,12 @@ async function main(): Promise<void> {
       `R@1=${pct(r.mean_recall_at_1)} ` +
       `R@10=${pct(r.mean_recall_at_10)} ` +
       `MRR=${pct(r.mean_mrr)}` +
-      Object.entries(r.recall_at_5_by_kind).map(([k, v]) => ` R@5[${k}]=${pct(v)}`).join('') +
+      Object.entries(r.recall_at_5_by_kind).map(([k, v]) =>
+        ` R@5[${k}]=${pct(v)} R-all@5[${k}]=${pct(r.recall_all_at_5_by_kind[k])}`).join('') +
       '\n',
     );
   }
-  process.stderr.write(`${tag}   best mode (R@5):     ${bestMode}\n`);
+  if (bestMode) process.stderr.write(`${tag}   best mode (R@5):     ${bestMode}\n`);
   process.stderr.write(`${tag}   receipt:             ${outFile}\n`);
 }
 
